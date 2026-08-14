@@ -123,18 +123,29 @@ def run_episode(env: MazeEnv, agent, mode: str, max_steps: int, rng,
             move = explorer.next_move(grid, (s.leader_x, s.leader_y))
             if move is None:
                 break  # fully explored / no path -> give up
-            mx, my = move
-            dx, dy = mx - s.leader_x, my - s.leader_y
-            a = {"UP": 0, "DOWN": 1, "LEFT": 2, "RIGHT": 3}.get(
-                {(-1, 0): "LEFT", (1, 0): "RIGHT", (0, -1): "UP",
-                 (0, 1): "DOWN"}.get((dx, dy), ""), -1)
-            if a < 0:
+            dx, dy = move[0] - s.leader_x, move[1] - s.leader_y
+            btn = {(-1, 0): "LEFT", (1, 0): "RIGHT", (0, -1): "UP",
+                   (0, 1): "DOWN"}.get((dx, dy))
+            if btn is None:
                 break
+            # enemies can block a tile (bump = attack, no movement); try the
+            # requested direction first, then fall back to the other three
+            a = {"UP": 0, "DOWN": 1, "LEFT": 2, "RIGHT": 3}[btn]
         else:  # q
             a = agent.choose(st, rng)
         obs, r, done, info = env.step(a)
         total_r += r
         steps += 1
+        if mode == "frontier" and not info["moved"] and not done:
+            # blocked (wall/enemy): try the other directions for progress
+            for alt in range(4):
+                if alt == a:
+                    continue
+                obs, r, done, info = env.step(alt)
+                total_r += r
+                steps += 1
+                if info["moved"] or done:
+                    break
         grid = env._reader.map_grid()
         s = info["state"]
         st1 = observed_state(env, grid, s)

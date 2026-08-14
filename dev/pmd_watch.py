@@ -72,6 +72,11 @@ class Renderer:
         self._rect = None
         self._cw = self._ch = 16
         self._margin_cols = 0
+        self._margin_right = 0
+        if engine == "ghostty":
+            # plain terminal: raw kitty-graphics escapes to stdout (no herdr)
+            from kitty import hide_cursor
+            hide_cursor()
         if engine == "herdr":
             from herdr_graphics import HerdrGraphics
             self._g = HerdrGraphics()
@@ -93,10 +98,30 @@ class Renderer:
     def frame(self, pil: Image.Image | None) -> None:
         if pil is None or self.engine == "none":
             return
-        if self.engine == "blocks":
+        if self.engine == "ghostty":
+            self._ghostty(pil)
+        elif self.engine == "blocks":
             self._blocks(pil)
         elif self.engine == "herdr" and self._g is not None:
             self._herdr(pil)
+
+    def _ghostty(self, pil):
+        import io
+        from kitty import clear_all, home, transmit_png
+        try:
+            cols, rows = os.get_terminal_size()
+        except Exception:
+            cols, rows = 80, 24
+        max_w, max_h = cols * 8, (rows - 2) * 16  # leave a couple lines for status
+        scale = min(max_w / pil.width, max_h / pil.height, 4.0)
+        disp = pil.resize((max(int(pil.width * scale), 1), max(int(pil.height * scale), 1)),
+                          Image.LANCZOS)
+        buf = io.BytesIO()
+        disp.save(buf, format="PNG", compress_level=0)
+        clear_all()
+        home()
+        transmit_png(buf.getvalue())
+        self._seq += 1
 
     def _herdr(self, pil):
         try:
@@ -136,7 +161,22 @@ class Renderer:
         sys.stdout.flush()
 
     def text_panel(self, lines: list[str]) -> None:
-        """Draw the last (rows-1) log lines into the left margin columns, in place."""
+        """Draw the last (rows-1) log lines. herdr: left margin columns.
+        ghostty/blocks: bottom status rows (full width)."""
+        if not lines:
+            return
+        if self.engine == "ghostty" or self.engine == "blocks":
+            try:
+                rows = os.get_terminal_size().lines
+            except Exception:
+                rows = 24
+            shown = lines[-(rows - 1):]
+            out = []
+            for i, ln in enumerate(shown):
+                out.append(f"\x1b[{rows - len(shown) + i};1H\x1b[K{ln[:120]}")
+            sys.stdout.write("".join(out) + "\x1b[0m")
+            sys.stdout.flush()
+            return
         if not self._margin_cols or not self._rect or self.engine != "herdr":
             return
         cols = min(self._margin_cols, max(int(self._rect.get("width", 40)), 1))
@@ -147,6 +187,13 @@ class Renderer:
         sys.stdout.flush()
 
     def close(self):
+        if self.engine == "ghostty":
+            try:
+                from kitty import clear_all, show_cursor
+                clear_all()
+                show_cursor()
+            except Exception:
+                pass
         if self._sock is not None:
             try:
                 self._sock.close()

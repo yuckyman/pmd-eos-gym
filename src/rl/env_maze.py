@@ -93,6 +93,7 @@ class MazeEnv:
             raise RuntimeError("call reset() first")
         g = self._emu.gamepad
         btn = ACTIONS[action]
+        before = (self._reader.read_state().leader_x, self._reader.read_state().leader_y)
         g.press(btn)
         self._emu.run_frames(self.action_repeat)
         g.release_all()
@@ -101,6 +102,7 @@ class MazeEnv:
 
         grid = self._reader.map_grid()
         s = self._reader.read_state()
+        moved = (s.leader_x, s.leader_y) != before
         self.revealed = self._revealed_walkable_count(grid)
         novelty = max(0, self.revealed - self._prev_revealed)
         self._prev_revealed = self.revealed
@@ -115,6 +117,7 @@ class MazeEnv:
         info = {
             "steps": self.steps,
             "state": s,
+            "moved": moved,
             "novelty": novelty,
             "revealed": self.revealed,
             "total_walkable": self.total_walkable,
