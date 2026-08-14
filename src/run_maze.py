@@ -352,7 +352,7 @@ def main() -> int:
             env.close()
 
     # ---- train on floor_1 ---------------------------------------------
-    _log(f"\n-- training tabular Q on floor_1 ({args.episodes} eps) --", fh)
+    _log(f"\n-- training {args.learner} Q on floor_1 ({args.episodes} eps) --", fh)
     if args.learner == "linear":
         from rl.linear_q import TileCodedQ
         agent = TileCodedQ(N_ACTIONS)
