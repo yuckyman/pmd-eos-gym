@@ -216,3 +216,67 @@ python3 -c "import sys; sys.path.insert(0,'src'); from rl.env import ReachStairs
 Note: scripts use the local macOS core `dev/core-macos/melondsds_libretro.dylib`;
 inside the container it's `/opt/cores/melondsds_libretro.so` and the ROM lives at
 `/app/roms/pmdsky.us.nds`.
+
+---
+
+## 8. Combat expansion (aiming, enemy observation, combat reward)
+
+### 8a. Aiming — START+direction turns (free action)
+
+Verified empirically: holding **START** brings up the directional grid; pressing a
+direction while it's held **turns the leader in place** (position unchanged) and is a
+**free action** — enemies don't act. Facing is read from `entity.animation_id`
+(`entity+0xB0`): **0=DOWN 2=RIGHT 4=UP 6=LEFT** (same ids in the walk and idle groups).
+Game guide: "Start Button - Activate the directional Grid", "Looking in a different
+direction" is listed under actions that DON'T use a turn.
+
+Timing: hold START ~8 frames, press the direction ~8 frames, release, settle ~20.
+
+Env actions: `TURN_UP`(8) `TURN_DOWN`(9) `TURN_LEFT`(10) `TURN_RIGHT`(11).
+
+> Bug caught during bring-up: the first cut mapped action→direction by index and
+> every turn landed 90° off (TURN_DOWN faced RIGHT). The action-name order is
+> (UP, DOWN, LEFT, RIGHT) but the dir-index order is (DOWN=0 RIGHT=1 UP=2 LEFT=3),
+> so a `TURN_ACTION_DIR = (2, 0, 3, 1)` remap is required.
+
+### 8b. Enemy observation (`GameStateReader.enemies()`)
+
+```
+for each active_monster_ptrs[i] (entity_table_hdr @ DUNGEON+0x12B28, ptrs @ +0x50):
+    info = *(ent+0xB4)
+    enemy iff info.is_not_team_member (0x6) AND NOT info.is_ally (0x8)
+    hp @ info+0x10, pos @ ent+0x4/+0x6
+```
+
+`DungeonState` gains: `facing`, `enemy_count`, `enemy_hp` (nearest), `enemy_dist`
+(manhattan), `enemy_adjacent`, `enemy_in_front` (nearest enemy on the tile the leader
+faces). `vector()` is now 31 dims; the env observation is 19 int32 dims:
+`[x, y, facing, enemy_hp, enemy_dist, enemy_in_front, enemy_adjacent, (id, pp, usable)×4]`.
+
+### 8c. `current_active_entity` can point at the WRONG monster
+
+During attack animations, `current_active_entity` (DUNGEON+0xC4) points at the
+**enemy** for ~20–80 frames (it returns to the leader around +90f). The old `_last`
+cache only handled the null case — a stale wrong-entity read showed the leader "taking
+21 damage" that was actually the enemy's HP (id 438 vs 249). Fix: validate
+`info.is_team_leader` (0x7) before trusting the entity; otherwise fall back to the cache.
+`MOVE_SETTLE` is 100 frames so the post-step read sees the leader again (and its
+post-damage HP), keeping damage attribution in the same step.
+
+### 8d. Combat reward (elegant: eliminating, not kill-maxing)
+
+```
+reward = -1 (step) + 50 × new_kills - 2 × damage_taken + 100 (stairs) / -100 (defeat)
+```
+
+- Kills are credited when an enemy's HP hits 0 **and** never double-counted (per-addr
+  `_fainted` set). Fainted enemies despawn from the active list quickly, so the env
+  samples `enemies()` every 12 frames during the MOVE settle.
+- Damage taken = leader HP drop since the last step (`prev_leader_hp` tracked per
+  episode). Punishing HP loss (and defeat at -100) rewards *clean* kills over trading
+  blows — the opposite of a naive kill-maximizer.
+- `info` now carries `kills`, `damage_taken`, `new_kills`, `dmg` per step.
+
+Verified end-to-end: aim (TURN_DOWN → `enemy_in_front=1`), then
+`MOVE1 #1: dmg=2 hp33→31`, `MOVE1 #2: enemy 12→1`, `MOVE1 #3: kills=1` —
+final `kills=1, damage_taken=2`.

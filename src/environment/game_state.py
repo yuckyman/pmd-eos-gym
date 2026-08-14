@@ -254,8 +254,14 @@ class GameStateReader:
             self._last = s
             return s
 
-        # leader entity (current_active_entity; null mid-walk-animation)
+        # leader entity (current_active_entity; null mid-walk-animation, and it
+        # can temporarily point at ANOTHER monster (e.g. the enemy) during
+        # attack animations — validate is_team_leader before trusting it)
         leader = self._m.ptr(dp + 0xC4)
+        if leader:
+            _info = self._m.ptr(leader + ENTITY_INFO_OFF)
+            if not _info or not (self._m.u8(_info + 0x7) or 0):  # is_team_leader
+                leader = None
         if leader:
             lx = self._m.s16(leader + 0x4)
             ly = self._m.s16(leader + 0x6)
