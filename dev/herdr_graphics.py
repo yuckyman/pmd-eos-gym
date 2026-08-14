@@ -227,6 +227,7 @@ def fit_placement(
     margin_rows_top: int = 0,
     margin_rows_bottom: int = 0,
     margin_cols_left: int = 0,
+    margin_cols_right: int = 0,
     halign: str = "center",
 ) -> dict:
     """Compute a placement that displays image_w x image_h (px) inside the
@@ -242,7 +243,7 @@ def fit_placement(
     """
     if not pane_rect:
         return {"viewport_col": 0, "viewport_row": 0, "grid_cols": 0, "grid_rows": 0}
-    cols = max(int(pane_rect.get("width", 0)) - margin_cols_left, 1)
+    cols = max(int(pane_rect.get("width", 0)) - margin_cols_left - margin_cols_right, 1)
     rows = max(int(pane_rect.get("height", 0)) - margin_rows_top - margin_rows_bottom, 1)
     box_w = cols * cell_width_px
     box_h = rows * cell_height_px

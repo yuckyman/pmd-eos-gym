@@ -82,9 +82,10 @@ class Renderer:
                 self._sock = self._g.stream_open(pane)
                 # auto margin: video column ~55% of the pane (DS is portrait; the
                 # right-aligned image leaves little dead space), text gets the rest.
-                if margin_cols is None:
-                    margin_cols = max(int(self._rect.get("width", 40) * 0.45) + 8, 28)
-                self._margin_cols = max(int(margin_cols), 0)
+                text_cols = max(int(self._rect.get("width", 40) * 0.45) + 8, 28)
+                self._margin_cols = max(int(margin_cols) if margin_cols is not None else text_cols, 0)
+                # right safety margin so a right-aligned image isn't clipped (~5%)
+                self._margin_right = max(int(self._rect.get("width", 40) * 0.05), 2)
             except Exception as e:
                 print(f"[pmd_watch] herdr stream failed ({e}); disabling rendering", file=sys.stderr)
                 self._g = None
@@ -108,7 +109,8 @@ class Renderer:
             disp = pil.resize((w, h), Image.LANCZOS)
             buf = io.BytesIO(); disp.save(buf, format="PNG", compress_level=0)
             placement = fit_placement(self._rect, self._cw, self._ch, disp.width, disp.height,
-                                      margin_cols_left=self._margin_cols, halign=self._halign)
+                                      margin_cols_left=self._margin_cols,
+                                      margin_cols_right=self._margin_right, halign=self._halign)
             self._seq += 1
             self._g.stream_send_frame(self._sock, "png", disp.width, disp.height,
                                       buf.getvalue(), placement=placement,

@@ -110,7 +110,7 @@ class MazeEnv:
                     or self.steps >= self.max_steps)
         reward = EXPLORE_REWARD * novelty + (STAIRS_REWARD if on_stairs else 0.0)
         if not done:
-            reward -= STEP_PENALTY
+            reward += STEP_PENALTY  # STEP_PENALTY is -0.1
         obs = self._observe(grid, s)
         info = {
             "steps": self.steps,
