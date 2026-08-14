@@ -375,9 +375,8 @@ def main() -> int:
                 break
     finally:
         env.close()
-    np.save(Q_PATH, agent.q)
-    _log(f"Q table saved -> {Q_PATH} (nonzero states: "
-         f"{int(np.count_nonzero(np.max(agent.q, axis=1)))})", fh)
+    np.save(Q_PATH, agent.theta if args.learner == "linear" else agent.q)
+    _log(f"learner weights saved -> {Q_PATH}", fh)
 
     # ---- evaluate (eps=0) on both floors --------------------------------
     _log("\n-- eval (greedy) --", fh)

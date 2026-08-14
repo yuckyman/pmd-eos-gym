@@ -13,14 +13,14 @@ from __future__ import annotations
 
 import numpy as np
 
-LR = 0.2
+LR = 0.3
 GAMMA = 0.95
 EPS_START = 0.4
 EPS_END = 0.05
 EPS_DECAY = 0.99
 
 GRID_W, GRID_H = 56, 32   # cols, rows of the dungeon grid
-N_TILINGS = 8             # number of offset tilings
+N_TILINGS = 4             # number of offset tilings
 POS_TILE = 7              # position tile size (cells) per tiling
 DIST_TILE = 2             # stairs-relative tile size (grid cells)
 FRAC_BUCKETS = 5          # explored-fraction buckets
