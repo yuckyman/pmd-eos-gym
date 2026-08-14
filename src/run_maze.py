@@ -138,14 +138,25 @@ def run_episode(env: MazeEnv, agent, mode: str, max_steps: int, rng,
         steps += 1
         if mode == "frontier" and not info["moved"] and not done:
             # blocked (wall/enemy): try the other directions for progress
+            fought = False
             for alt in range(4):
                 if alt == a:
                     continue
                 obs, r, done, info = env.step(alt)
                 total_r += r
                 steps += 1
-                if info["moved"] or done:
+                if info["moved"]:
                     break
+                fought = True  # also blocked here
+            if not info["moved"] and not done and fought:
+                # likely an enemy in the corridor: fight it with Tackle (move 1)
+                for _ in range(3):
+                    env.use_move(0)
+                    obs, r, done, info = env.step(a)
+                    total_r += r
+                    steps += 1
+                    if info["moved"] or done:
+                        break
         grid = env._reader.map_grid()
         s = info["state"]
         st1 = observed_state(env, grid, s)
@@ -186,7 +197,7 @@ def main() -> int:
                     help="training episodes on floor_1")
     ap.add_argument("--budget-min", type=float, default=25.0,
                     help="wall-clock training budget in minutes (whichever first)")
-    ap.add_argument("--max-steps", type=int, default=400)
+    ap.add_argument("--max-steps", type=int, default=600)
     ap.add_argument("--eval-eps", type=int, default=3,
                     help="eval episodes (random uses more)")
     args = ap.parse_args()

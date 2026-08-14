@@ -254,14 +254,28 @@ class GameStateReader:
             self._last = s
             return s
 
-        # leader entity (current_active_entity; null mid-walk-animation, and it
-        # can temporarily point at ANOTHER monster (e.g. the enemy) during
-        # attack animations — validate is_team_leader before trusting it)
-        leader = self._m.ptr(dp + 0xC4)
-        if leader:
-            _info = self._m.ptr(leader + ENTITY_INFO_OFF)
-            if not _info or not (self._m.u8(_info + 0x7) or 0):  # is_team_leader
-                leader = None
+        # leader entity. current_active_entity (dp+0xC4) is unreliable here:
+        # it is null between actions, points at ANOTHER monster during attack
+        # animations, and can be the PARTNER taking its turn (the partner swaps
+        # places with the leader in this game). The active-monster table always
+        # carries the true team-leader entity, so scan it first and fall back
+        # to current_active_entity (validated) only if the scan fails.
+        leader = None
+        et = dp + ENTITY_TABLE_OFF
+        for i in range(20):
+            p = self._m.ptr(et + ACTIVE_MONSTER_PTRS_OFF + i * 4)
+            if not p:
+                continue
+            info = self._m.ptr(p + ENTITY_INFO_OFF)
+            if info and (self._m.u8(info + 0x7) or 0):  # is_team_leader
+                leader = p
+                break
+        if leader is None:
+            cand = self._m.ptr(dp + 0xC4)
+            if cand:
+                _info = self._m.ptr(cand + ENTITY_INFO_OFF)
+                if _info and (self._m.u8(_info + 0x7) or 0):
+                    leader = cand
         if leader:
             lx = self._m.s16(leader + 0x4)
             ly = self._m.s16(leader + 0x6)

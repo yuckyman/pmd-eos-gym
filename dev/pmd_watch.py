@@ -63,9 +63,10 @@ class Renderer:
     """
 
     def __init__(self, engine: str, pane: str | None, margin_cols: int | None = None,
-                 halign: str = "right"):
+                 halign: str = "right", fullscreen: bool = False):
         self.engine = engine
         self._halign = halign
+        self._fullscreen = fullscreen
         self._g = None
         self._sock = None
         self._seq = 0
@@ -73,10 +74,20 @@ class Renderer:
         self._cw = self._ch = 16
         self._margin_cols = 0
         self._margin_right = 0
+        self._gid = 0  # kitty image id counter (draw-then-delete = no flicker)
         if engine == "ghostty":
-            # plain terminal: raw kitty-graphics escapes to stdout (no herdr)
-            from kitty import hide_cursor
+            from kitty import clear_all, hide_cursor
             hide_cursor()
+            clear_all()
+            os.write(sys.stdout.fileno(), b"\x1b[2J\x1b[H")
+            if margin_cols is None:
+                try:
+                    width = os.get_terminal_size().columns
+                except Exception:
+                    width = 80
+                margin_cols = max(int(width * 0.45) + 8, 28)
+            self._margin_cols = max(int(margin_cols), 0)
+            self._margin_right = 0
         if engine == "herdr":
             from herdr_graphics import HerdrGraphics
             self._g = HerdrGraphics()
@@ -107,20 +118,32 @@ class Renderer:
 
     def _ghostty(self, pil):
         import io
-        from kitty import clear_all, home, transmit_png
+        from kitty import delete_id, transmit_png
         try:
             cols, rows = os.get_terminal_size()
         except Exception:
             cols, rows = 80, 24
-        max_w, max_h = cols * 8, (rows - 2) * 16  # leave a couple lines for status
-        scale = min(max_w / pil.width, max_h / pil.height, 4.0)
+        out = sys.stdout.buffer
+        if self._fullscreen:
+            # maximized image-only: fill the whole terminal
+            max_w, max_h = cols * 8, rows * 16 - 1
+            scale = min(max_w / pil.width, max_h / pil.height, 8.0)
+            out.write(b"\x1b[H")
+        else:
+            # two-column: image placed right of the text margin, at the top
+            avail = max(cols - self._margin_cols, 1)
+            max_w, max_h = avail * 8, (rows - 1) * 16
+            scale = min(max_w / pil.width, max_h / pil.height, 4.0)
+            out.write(f"\x1b[1;{self._margin_cols + 1}H".encode())
         disp = pil.resize((max(int(pil.width * scale), 1), max(int(pil.height * scale), 1)),
                           Image.LANCZOS)
         buf = io.BytesIO()
         disp.save(buf, format="PNG", compress_level=0)
-        clear_all()
-        home()
-        transmit_png(buf.getvalue())
+        self._gid += 1
+        gid = self._gid
+        transmit_png(buf.getvalue(), image_id=gid)
+        if self._gid > 1:
+            delete_id(self._gid - 1)  # delete previous AFTER drawing new -> no blank gap
         self._seq += 1
 
     def _herdr(self, pil):
@@ -161,19 +184,18 @@ class Renderer:
         sys.stdout.flush()
 
     def text_panel(self, lines: list[str]) -> None:
-        """Draw the last (rows-1) log lines. herdr: left margin columns.
-        ghostty/blocks: bottom status rows (full width)."""
-        if not lines:
+        """Draw the last (rows-1) log lines. herdr/ghostty: left margin columns;
+        blocks: bottom status rows. Disabled in fullscreen (image only)."""
+        if not lines or self._fullscreen:
             return
-        if self.engine == "ghostty" or self.engine == "blocks":
+        if self.engine == "ghostty":
             try:
                 rows = os.get_terminal_size().lines
             except Exception:
                 rows = 24
+            cols = max(self._margin_cols, 1)
             shown = lines[-(rows - 1):]
-            out = []
-            for i, ln in enumerate(shown):
-                out.append(f"\x1b[{rows - len(shown) + i};1H\x1b[K{ln[:120]}")
+            out = [f"\x1b[{i + 1};1H\x1b[K{ln[:cols - 1].ljust(cols - 1)}" for i, ln in enumerate(shown)]
             sys.stdout.write("".join(out) + "\x1b[0m")
             sys.stdout.flush()
             return
@@ -222,6 +244,9 @@ def main() -> int:
     ap.add_argument("--columns", type=int, default=None,
                     help="reserve this many left columns for the text-log panel "
                          "(default: ~45% of the pane width); image right-aligned beside it")
+    ap.add_argument("--fullscreen", action="store_true",
+                    help="demo: maximize the terminal, show ONLY the emulated screen at "
+                         "max fps (no metadata/logs/panel). Implies --engine ghostty.")
     args = ap.parse_args()
 
     state = Path(args.state) if os.sep in args.state else BASE / args.state
@@ -234,7 +259,11 @@ def main() -> int:
     rng = random.Random(args.seed)
     script = [KEYS[c] for c in args.script.split()] if args.script else None
 
-    renderer = Renderer(args.engine, args.pane, margin_cols=args.columns)
+    if args.fullscreen:
+        args.engine = "ghostty"
+        args.fps = 0.0  # render every iteration (max fps)
+
+    renderer = Renderer(args.engine, args.pane, margin_cols=args.columns, fullscreen=args.fullscreen)
     panel_lines: list[str] = []
     print(f"[pmd_watch] engine={args.engine} state={state} "
           f"fps={args.fps}{' explore' if args.explore else ''}"
@@ -267,7 +296,7 @@ def main() -> int:
                 steps += 1
                 frames_run += args.hold
 
-                if time.time() - last_frame > 1.0 / args.fps:
+                if time.time() - last_frame > (1.0 / args.fps if args.fps > 0 else 0.0):
                     renderer.frame(env.frame_image())
                     s = reader.read_state()
                     line = (f"[pmd_watch] step={steps} action={last_btn or '-'} "
@@ -275,13 +304,14 @@ def main() -> int:
                             f"stairs=({s.stairs_x},{s.stairs_y}) d={s.stairs_dist} "
                             f"belly={s.belly}/{s.max_belly} hp={s.hp} "
                             f"on_stairs={s.valid and s.stairs_dist == 0}")
-                    print(line, flush=True)
                     log.write(line + "\n")
-                    # panel lines drop the [pmd_watch] prefix to fit more context
-                    panel_lines.append(line.split("] ", 1)[1] if "] " in line else line)
-                    renderer.text_panel(panel_lines)
+                    # fullscreen: image only, no terminal clutter (log file only)
+                    if not args.fullscreen:
+                        print(line, flush=True)
+                        panel_lines.append(line.split("] ", 1)[1] if "] " in line else line)
+                        renderer.text_panel(panel_lines)
                     if s.valid and s.stairs_dist == 0:
-                        print(f"[pmd_watch] ON STAIRS after {steps} steps", flush=True)
+                        print(f"[pmd_watch] ON STAIRS after {steps} steps", flush=True) if not args.fullscreen else log.write("ON STAIRS\n")
                     last_frame = time.time()
     except KeyboardInterrupt:
         pass

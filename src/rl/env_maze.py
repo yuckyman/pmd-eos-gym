@@ -41,6 +41,13 @@ STEP_PENALTY = -0.1
 SETTLE_FRAMES = 12  # current_active_entity is null for ~10f after an action
 UNSTICK_B_PRESSES = 3
 UNSTICK_MAX_A_PRESSES = 12
+# 'use move' macro timings (verified against exp_0300 / floor savestates):
+# X (main menu) -> X (Moves modal, D-pad selects) -> X (specific-move modal)
+# -> X (use). Cursor persists between uses; wraps past the last existing move.
+MOVE_HOLD = 5
+MOVE_GAP = 30
+MOVE_SETTLE = 100
+MOVES_COUNT = 4
 
 
 class MazeEnv:
@@ -52,7 +59,7 @@ class MazeEnv:
         rom_path: str = "/app/roms/pmdsky.us.nds",
         core_path: str = "/opt/cores/melondsds_libretro.so",
         action_repeat: int = 16,
-        max_steps: int = 400,
+        max_steps: int = 600,
     ) -> None:
         self.state_path = state_path
         self.action_repeat = action_repeat
@@ -66,6 +73,7 @@ class MazeEnv:
         self._prev_revealed = 0
         self.revealed = 0  # current episode's revealed-walkable count
         self.total_walkable = 0  # static per floor (terrain==1 count)
+        self._move_cursor = 0  # Moves-modal cursor (see use_move)
 
     # -- lifecycle -----------------------------------------------------
 
@@ -80,6 +88,7 @@ class MazeEnv:
         self._reader = GameStateReader(self._emu.memory)
         self._m = self._emu.memory
         self.steps = 0
+        self._move_cursor = 0  # fresh savestate => menu cursor back at move 1
         self._unstick()
         self._step_off_stairs()
         grid = self._reader.map_grid()
@@ -180,6 +189,37 @@ class MazeEnv:
                     g.release_all()
                     self._emu.run_frames(SETTLE_FRAMES)
                     return
+
+    def use_move(self, n: int) -> None:
+        """Use move index n (0..3) via the X x4 menu macro (no shortcut).
+
+        Verified: X opens main menu -> Moves modal -> specific-move modal ->
+        use; D-pad DOWN on the Moves modal selects the next move; the cursor
+        persists across uses and wraps past the last existing move, so the
+        env tracks it and presses (n - cursor) mod n_existing DOWNs.
+        """
+        s = self._reader.read_state()
+        n_existing = sum(1 for mid in s.move_ids if mid != 0)
+        if n_existing == 0 or n >= n_existing:
+            return  # no such move: no-op
+        g = self._emu.gamepad
+
+        def tap(btn: str) -> None:
+            g.press(btn)
+            self._emu.run_frames(MOVE_HOLD)
+            g.release_all()
+            self._emu.run_frames(MOVE_GAP)
+
+        ndowns = (n - self._move_cursor) % n_existing
+        tap("X")
+        tap("X")
+        for _ in range(ndowns):
+            tap("DOWN")
+        tap("X")
+        tap("X")
+        self._emu.run_frames(MOVE_SETTLE)
+        self._move_cursor = n
+        self.steps += 1  # a turn-consuming action
 
     # -- observation ------------------------------------------------------
 
