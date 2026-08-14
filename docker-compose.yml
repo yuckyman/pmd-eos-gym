@@ -1,0 +1,22 @@
+# pmd-agent dev compose
+# No `platform:` pin → builds/runs natively on the M4 (linux/arm64), matching the core binary.
+# Project code + ROM are bind-mounted for fast iteration; the core is baked into the image.
+#
+# RL runs: `docker compose run --rm agent python3 -m run_rl 120 ...` with optional
+# rendering --render bare|minimal|full --render-pane <pane> (streams the emulation
+# into a herdr pane via the mounted host herdr socket).
+
+services:
+  agent:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    environment:
+      PYTHONPATH: /app/src:/app/dev
+    volumes:
+      - ./src:/app/src
+      - ./tests:/app/tests
+      - ./roms:/app/roms
+      - ./dev:/app/dev
+    working_dir: /app
+    command: ["python3", "-m", "milestone1"]

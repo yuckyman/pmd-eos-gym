@@ -1,0 +1,7 @@
+# Pinned after verified first install in the pmd-agent image (Ubuntu 24.04, Python 3.12).
+# Verified against libretro.py repo: requires Python >= 3.12.
+libretro.py==0.8.2
+numpy==2.5.2
+pillow==12.3.0
+typing_extensions==4.16.0
+gymnasium==1.2.0
