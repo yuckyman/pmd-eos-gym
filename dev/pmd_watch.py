@@ -56,10 +56,15 @@ CTL = ("RIGHT", "RIGHT", "RIGHT", "RIGHT", "UP", "DOWN", "LEFT", "A", "A", "B") 
 
 
 class Renderer:
-    """Streams frames via the chosen engine. No-op if img is None."""
+    """Streams frames via the chosen engine. No-op if img is None.
 
-    def __init__(self, engine: str, pane: str | None, rect_cb=None):
+    margin_cols reserves the left N columns of the pane for a text-log panel;
+    the image is placed to the RIGHT of them so the overlay never blocks text.
+    """
+
+    def __init__(self, engine: str, pane: str | None, margin_cols: int = 0):
         self.engine = engine
+        self._margin_cols = max(int(margin_cols), 0)
         self._g = None
         self._sock = None
         self._seq = 0
@@ -95,7 +100,8 @@ class Renderer:
             h = max(int(pil.height * scale), 1)
             disp = pil.resize((w, h), Image.LANCZOS)
             buf = io.BytesIO(); disp.save(buf, format="PNG", compress_level=0)
-            placement = fit_placement(self._rect, self._cw, self._ch, disp.width, disp.height)
+            placement = fit_placement(self._rect, self._cw, self._ch, disp.width, disp.height,
+                                      margin_cols_left=self._margin_cols)
             self._seq += 1
             self._g.stream_send_frame(self._sock, "png", disp.width, disp.height,
                                       buf.getvalue(), placement=placement,
@@ -118,6 +124,17 @@ class Renderer:
                 cells.append(f"\x1b[38;2;{r1};{g1};{b1}m\x1b[48;2;{r2};{g2};{b2}m▀")
             out.append("".join(cells))
         sys.stdout.write("\x1b[H" + "\n".join(out) + "\x1b[0m")
+        sys.stdout.flush()
+
+    def text_panel(self, lines: list[str]) -> None:
+        """Draw the last (rows-1) log lines into the left margin columns, in place."""
+        if not self._margin_cols or not self._rect or self.engine != "herdr":
+            return
+        cols = min(self._margin_cols, max(int(self._rect.get("width", 40)), 1))
+        rows = max(int(self._rect.get("height", 20)), 3)
+        shown = lines[-(rows - 1):]
+        out = [f"\x1b[{i + 1};1H\x1b[K{ln[:cols - 1].ljust(cols - 1)}" for i, ln in enumerate(shown)]
+        sys.stdout.write("".join(out) + "\x1b[0m")
         sys.stdout.flush()
 
     def close(self):
@@ -146,6 +163,9 @@ def main() -> int:
     ap.add_argument("--fps", type=float, default=4.0)
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--log", default="tests/rl/pmd_watch.log")
+    ap.add_argument("--columns", type=int, default=36,
+                    help="reserve this many left columns for the text-log panel "
+                         "(image placed to the right); 0 = no panel (single column)")
     args = ap.parse_args()
 
     state = Path(args.state) if os.sep in args.state else BASE / args.state
@@ -158,7 +178,8 @@ def main() -> int:
     rng = random.Random(args.seed)
     script = [KEYS[c] for c in args.script.split()] if args.script else None
 
-    renderer = Renderer(args.engine, args.pane)
+    renderer = Renderer(args.engine, args.pane, margin_cols=args.columns)
+    panel_lines: list[str] = []
     print(f"[pmd_watch] engine={args.engine} state={state} "
           f"fps={args.fps}{' explore' if args.explore else ''}"
           f"{' script=' + ' '.join(script or []) if script else ''}", flush=True)
@@ -200,6 +221,8 @@ def main() -> int:
                             f"on_stairs={s.valid and s.stairs_dist == 0}")
                     print(line, flush=True)
                     log.write(line + "\n")
+                    panel_lines.append(line)
+                    renderer.text_panel(panel_lines)
                     if s.valid and s.stairs_dist == 0:
                         print(f"[pmd_watch] ON STAIRS after {steps} steps", flush=True)
                     last_frame = time.time()
