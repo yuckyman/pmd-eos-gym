@@ -227,12 +227,15 @@ def fit_placement(
     margin_rows_top: int = 0,
     margin_rows_bottom: int = 0,
     margin_cols_left: int = 0,
+    halign: str = "center",
 ) -> dict:
     """Compute a placement that displays image_w x image_h (px) inside the
-    pane's cell rect with the aspect ratio preserved (letterboxed + centered).
+    pane's cell rect with the aspect ratio preserved (letterboxed).
 
     margin_cols_left reserves that many columns (e.g. for a text-log panel) so
     the image is placed to the RIGHT of them and never overlaps the text.
+    halign: "left" | "center" | "right" — horizontal alignment within the
+    image region (right is nice for portrait screens with dead side space).
 
     grid_cols == 0 makes herdr fill the pane's inner rect, so callers that
     pre-fit the image to the pane box may pass the zeros default instead.
@@ -251,7 +254,12 @@ def fit_placement(
     else:
         grid_rows = rows
         grid_cols = max(round(ar * grid_rows * cell_height_px / cell_width_px), 1)
-    viewport_col = margin_cols_left + max((cols - grid_cols) // 2, 0)
+    if halign == "right":
+        viewport_col = margin_cols_left + max(cols - grid_cols, 0)
+    elif halign == "left":
+        viewport_col = margin_cols_left
+    else:
+        viewport_col = margin_cols_left + max((cols - grid_cols) // 2, 0)
     viewport_row = margin_rows_top + max((rows - grid_rows) // 2, 0)
     return {
         "viewport_col": viewport_col,

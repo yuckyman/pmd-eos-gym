@@ -62,14 +62,16 @@ class Renderer:
     the image is placed to the RIGHT of them so the overlay never blocks text.
     """
 
-    def __init__(self, engine: str, pane: str | None, margin_cols: int = 0):
+    def __init__(self, engine: str, pane: str | None, margin_cols: int | None = None,
+                 halign: str = "right"):
         self.engine = engine
-        self._margin_cols = max(int(margin_cols), 0)
+        self._halign = halign
         self._g = None
         self._sock = None
         self._seq = 0
         self._rect = None
         self._cw = self._ch = 16
+        self._margin_cols = 0
         if engine == "herdr":
             from herdr_graphics import HerdrGraphics
             self._g = HerdrGraphics()
@@ -78,6 +80,11 @@ class Renderer:
                 self._cw, self._ch = info["cell_width_px"], info["cell_height_px"]
                 self._rect = self._g.pane_rect(pane)
                 self._sock = self._g.stream_open(pane)
+                # auto margin: video column ~55% of the pane (DS is portrait; the
+                # right-aligned image leaves little dead space), text gets the rest.
+                if margin_cols is None:
+                    margin_cols = max(int(self._rect.get("width", 40) * 0.45), 20)
+                self._margin_cols = max(int(margin_cols), 0)
             except Exception as e:
                 print(f"[pmd_watch] herdr stream failed ({e}); disabling rendering", file=sys.stderr)
                 self._g = None
@@ -101,7 +108,7 @@ class Renderer:
             disp = pil.resize((w, h), Image.LANCZOS)
             buf = io.BytesIO(); disp.save(buf, format="PNG", compress_level=0)
             placement = fit_placement(self._rect, self._cw, self._ch, disp.width, disp.height,
-                                      margin_cols_left=self._margin_cols)
+                                      margin_cols_left=self._margin_cols, halign=self._halign)
             self._seq += 1
             self._g.stream_send_frame(self._sock, "png", disp.width, disp.height,
                                       buf.getvalue(), placement=placement,
@@ -163,9 +170,9 @@ def main() -> int:
     ap.add_argument("--fps", type=float, default=4.0)
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--log", default="tests/rl/pmd_watch.log")
-    ap.add_argument("--columns", type=int, default=36,
+    ap.add_argument("--columns", type=int, default=None,
                     help="reserve this many left columns for the text-log panel "
-                         "(image placed to the right); 0 = no panel (single column)")
+                         "(default: ~45% of the pane width); image right-aligned beside it")
     args = ap.parse_args()
 
     state = Path(args.state) if os.sep in args.state else BASE / args.state
