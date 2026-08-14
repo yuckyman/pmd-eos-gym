@@ -136,13 +136,17 @@ class HerdrGraphics:
         placement: dict | None = None,
         sequence: int = 0,
         revision: int = 0,
-        wait_ms: int = 200,
+        wait_ms: int = 10,
     ) -> str | None:
         """Write one frame to an open stream socket.
 
         herdr acks ok with silence -- it writes an error line only when the
         frame is rejected (then the stream closes). Returns None on silent
         accept, or the error text if the server pushed an error line.
+
+        wait_ms: how long to poll for a rejection line. herdr never acks
+        accepted frames, so this MUST stay small: the old 500/200ms defaults
+        stalled every frame to ~2-5fps (measured 1.98fps @500ms, 73fps @10ms).
         """
         header = {
             "format": format_,
@@ -218,6 +222,42 @@ class HerdrGraphics:
         return None
 
 
+def fit_size(
+    pane_rect: dict | None,
+    cell_width_px: int,
+    cell_height_px: int,
+    image_w: int,
+    image_h: int,
+    margin_cols_left: int = 0,
+    margin_cols_right: int = 0,
+    max_scale: float = 4.0,
+) -> tuple[int, int]:
+    """Return the (w, h) pixel size a streamer should resize its frame to so
+    that fit_placement can place it with NO clipping: the image fits inside
+    (or exactly on) the placement grid it will compute.
+
+    Must be used together with fit_placement using the same margins; sizing
+    to the full pane and placing into a smaller (margin-reduced) box makes
+    herdr clip the image (a zoomed crop).
+    """
+    if not pane_rect:
+        return image_w, image_h
+    cols = max(int(pane_rect.get("width", 0)) - margin_cols_left - margin_cols_right, 1)
+    rows = max(int(pane_rect.get("height", 0)), 1)
+    box_w, box_h = cols * cell_width_px, rows * cell_height_px
+    ar = image_w / image_h
+    box_ar = box_w / box_h
+    if ar > box_ar:
+        grid_cols = cols
+        grid_rows = max(round(grid_cols * cell_width_px / (ar * cell_height_px)), 1)
+    else:
+        grid_rows = rows
+        grid_cols = max(round(ar * grid_rows * cell_height_px / cell_width_px), 1)
+    scale = min(grid_cols * cell_width_px / image_w, grid_rows * cell_height_px / image_h,
+                max_scale)
+    return max(int(image_w * scale), 1), max(int(image_h * scale), 1)
+
+
 def fit_placement(
     pane_rect: dict | None,
     cell_width_px: int,
@@ -237,6 +277,12 @@ def fit_placement(
     the image is placed to the RIGHT of them and never overlaps the text.
     halign: "left" | "center" | "right" — horizontal alignment within the
     image region (right is nice for portrait screens with dead side space).
+
+    Margins/halign are fully explicit here (no env defaults). Streamers that
+    want the pmd_watch debug layout resolve env vars themselves and pass the
+    values, so callers that explicitly want no margins (e.g. fullscreen) get
+    them. Use with fit_size() — together they guarantee the frame fits the
+    placement grid with no clipping.
 
     grid_cols == 0 makes herdr fill the pane's inner rect, so callers that
     pre-fit the image to the pane box may pass the zeros default instead.

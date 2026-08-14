@@ -37,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from agents.heuristic import FrontierExplorer  # noqa: E402
 from rl.env_maze import ACTIONS, MazeEnv  # noqa: E402
+from rl.linear_q import TileCodedQ  # noqa: E402
 
 CORE = "dev/core-macos/melondsds_libretro.dylib"
 ROM = "roms/pmdsky.us.nds"
@@ -122,6 +123,29 @@ def build_state(grid: np.ndarray, s, explored_frac: float) -> int:
             * FRAC_BUCKETS + frac)
 
 
+class _FS:
+    """Feature-state consumed by TileCodedQ (tile-coding inputs)."""
+    __slots__ = ("leader_x", "leader_y", "stairs_revealed", "dx", "dy", "frac_bucket")
+    def __init__(self, x, y, revealed, dx, dy, frac):
+        self.leader_x, self.leader_y = x, y
+        self.stairs_revealed, self.dx, self.dy = revealed, dx, dy
+        self.frac_bucket = frac
+
+
+def observed_features(env, grid: np.ndarray, s, CELL=4) -> _FS:
+    """Build tile-coded feature-state from the fog grid + DungeonState."""
+    sx, sy = s.stairs_x, s.stairs_y
+    revealed = bool(0 <= sx < grid.shape[1] and 0 <= sy < grid.shape[0]
+                    and grid[sy, sx, 2])
+    if revealed:
+        dx = int(np.clip(round((sx - s.leader_x) / CELL), -28, 28))
+        dy = int(np.clip(round((sy - s.leader_y) / CELL), -16, 16))
+    else:
+        dx = dy = 0
+    frac = int(min(env.revealed / env.total_walkable * 5, 4)) if env.total_walkable else 0
+    return _FS(s.leader_x, s.leader_y, revealed, dx, dy, frac)
+
+
 def observed_state(env, grid: np.ndarray, s) -> int:
     frac = env.revealed / env.total_walkable if env.total_walkable else 0.0
     return build_state(grid, s, frac)
@@ -146,12 +170,12 @@ class TabularQ:
 
 
 def run_episode(env: MazeEnv, agent, mode: str, max_steps: int, rng,
-                explorer=None, renderer=None) -> dict:
+                explorer=None, renderer=None, state_builder=None) -> dict:
     """mode: 'q' (choose via agent, update), 'random', 'frontier'."""
     env.reset()
     grid = env._reader.map_grid()
     s = env._reader.read_state()
-    st = observed_state(env, grid, s)
+    st = (state_builder or observed_state)(env, grid, s)
     total_r = 0.0
     info = {"on_stairs": False, "explored_frac": 0.0, "steps": 0}
     last_moved_step = 0
@@ -199,7 +223,7 @@ def run_episode(env: MazeEnv, agent, mode: str, max_steps: int, rng,
         prev_hp, prev_belly = cur.hp, cur.belly
         if isinstance(a, int) and a >= 4:
             moves_used += 1
-        if renderer is not None and time.time() - _last_rend > 0.3:
+        if renderer is not None and time.time() - _last_rend > 0.02:
             renderer.frame(env.frame())
             _last_rend = time.time()
         if mode == "frontier" and not info["moved"] and not done:
@@ -228,7 +252,7 @@ def run_episode(env: MazeEnv, agent, mode: str, max_steps: int, rng,
                         break
         grid = env._reader.map_grid()
         s = info["state"]
-        st1 = observed_state(env, grid, s)
+        st1 = (state_builder or observed_state)(env, grid, s)
         if mode == "q":
             agent.update(st, a, r, st1, done)
         st = st1
@@ -250,10 +274,10 @@ def run_episode(env: MazeEnv, agent, mode: str, max_steps: int, rng,
 
 
 def evaluate(env: MazeEnv, mode: str, n_eps: int, max_steps: int, rng,
-             agent=None, renderer=None) -> dict:
+             agent=None, renderer=None, state_builder=None) -> dict:
     """Run n_eps deterministic-ish episodes (random is averaged)."""
     explorer = FrontierExplorer() if mode == "frontier" else None
-    res = [run_episode(env, agent, mode, max_steps, rng, explorer, renderer)
+    res = [run_episode(env, agent, mode, max_steps, rng, explorer, renderer, state_builder)
            for _ in range(n_eps)]
     reach = sum(r["reach"] for r in res) / len(res)
     reached_steps = [r["steps"] for r in res if r["reach"]]
@@ -286,6 +310,8 @@ def main() -> int:
     ap.add_argument("--render", action="store_true",
                     help="stream frames to a herdr pane during training")
     ap.add_argument("--pane", default=None, help="herdr pane id for --render")
+    ap.add_argument("--learner", choices=["tabular", "linear"], default="linear",
+                    help="Q learner: linear (tile-coded, generalizes) or tabular (baseline)")
     args = ap.parse_args()
 
     from rl.lock import acquire as _acq, release as _rel
@@ -309,11 +335,11 @@ def main() -> int:
     # ---- baselines ----------------------------------------------------
     _log("\n-- baselines (per floor) --", fh)
     base = {}
-    frontier_max = args.max_steps * 2  # frontier fights blockers: generous budget
+    frontier_max = min(args.max_steps, 500)  # frontier: bounded budget
     for name, path in (("floor_1", FLOOR_1), ("floor_2", FLOOR_2)):
         env = make_env(path, frontier_max)
         try:
-            rand = evaluate(env, "random", 10, args.max_steps, rng, renderer=renderer)
+            rand = evaluate(env, "random", 5, min(args.max_steps, 250), rng, renderer=renderer)
             _log(f"[{name}] random: reach={rand['reach_pct']:.0f}% "
                  f"steps={rand['avg_steps']:.0f} explored={rand['avg_explored_pct']:.0f}%",
                  fh)
@@ -327,12 +353,18 @@ def main() -> int:
 
     # ---- train on floor_1 ---------------------------------------------
     _log(f"\n-- training tabular Q on floor_1 ({args.episodes} eps) --", fh)
-    agent = TabularQ()
+    if args.learner == "linear":
+        from rl.linear_q import TileCodedQ
+        agent = TileCodedQ(N_ACTIONS)
+        state_builder = observed_features
+    else:
+        agent = TabularQ()
+        state_builder = observed_state
     env = make_env(FLOOR_1)
     t0 = time.time()
     try:
         for ep in range(1, args.episodes + 1):
-            res = run_episode(env, agent, "q", args.max_steps, rng, renderer=renderer)
+            res = run_episode(env, agent, "q", args.max_steps, rng, renderer=renderer, state_builder=state_builder)
             agent.decay()
             if ep % 10 == 0 or ep == 1:
                 _log(f"  ep {ep:3d} reward={res['total_r']:8.1f} "
@@ -354,7 +386,7 @@ def main() -> int:
     for name, path in (("floor_1", FLOOR_1), ("floor_2", FLOOR_2)):
         env = make_env(path)
         try:
-            ev = evaluate(env, "q", args.eval_eps, args.max_steps, rng, agent, renderer=renderer)
+            ev = evaluate(env, "q", args.eval_eps, args.max_steps, rng, agent, renderer=renderer, state_builder=state_builder)
             evals[name] = ev
             _log(f"[{name}] Q(greedy): reach={ev['reach_pct']:.0f}% "
                  f"steps={ev['avg_steps']:.0f} explored={ev['avg_explored_pct']:.0f}% "

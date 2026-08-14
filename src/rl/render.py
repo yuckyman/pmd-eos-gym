@@ -93,24 +93,57 @@ class Renderer:
 
     # -- frames (emulation) --------------------------------------------
 
+    @staticmethod
+    def _margin_from_env(name: str, rect: dict | None, default: int = 0) -> int:
+        """PMD_VIEW_MARGIN_COLS_LEFT/RIGHT env: fixed count or "N%" of the
+        pane width (proportionate to pane size), matching fit_placement."""
+        import os
+
+        v = (os.environ.get(name) or "").strip()
+        if not v:
+            return default
+        if v.endswith("%"):
+            try:
+                frac = float(v[:-1]) / 100.0
+            except ValueError:
+                return default
+            if rect:
+                return max(int(rect.get("width", 0) * frac), 0)
+            return default
+        try:
+            return max(int(v), 0)
+        except ValueError:
+            return default
+
+    def _margin_left(self) -> int:
+        return self._margin_from_env("PMD_VIEW_MARGIN_COLS_LEFT", self._rect)
+
+    def _margin_right(self) -> int:
+        return self._margin_from_env("PMD_VIEW_MARGIN_COLS_RIGHT", self._rect)
+
     def frame(self, pil: Image.Image) -> None:
         if self._g is None:
             return
         try:
-            scale = min(
-                (self._rect or {}).get("width", 40) * self._cw / max(pil.width, 1),
-                (self._rect or {}).get("height", 20) * self._ch / max(pil.height, 1),
-                4.0,
-            )
-            w = max(int(pil.width * scale), 1)
-            h = max(int(pil.height * scale), 1)
+            # size the frame to the AVAILABLE region (pane minus the debug-mode
+            # text-panel margins) so fit_placement places it with NO clipping.
+            # Sizing to the full pane and placing into a smaller box makes
+            # herdr clip the image (zoomed crop).
+            from herdr_graphics import fit_size
+
+            w, h = fit_size(self._rect, self._cw, self._ch, pil.width, pil.height,
+                            margin_cols_left=self._margin_left(),
+                            margin_cols_right=self._margin_right())
             disp = pil.resize((w, h), Image.LANCZOS)
             buf = io.BytesIO()
             disp.save(buf, format="PNG", compress_level=0)
             from herdr_graphics import fit_placement
 
             placement = fit_placement(
-                self._rect, self._cw, self._ch, disp.width, disp.height
+                self._rect, self._cw, self._ch, disp.width, disp.height,
+                margin_cols_left=self._margin_left(),
+                margin_cols_right=self._margin_right(),
+                halign=os.environ.get("PMD_VIEW_HALIGN", "center"),
             )
             self._seq += 1
             self._g.stream_send_frame(

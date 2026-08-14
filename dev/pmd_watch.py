@@ -17,10 +17,21 @@ Input modes:
                  (u/d/l/r/a/b/x), held --hold frames each
   (omit both)    watch only, no input
 
+Perf notes (measured on this machine, pane wE:p21):
+  - herdr was capped at ~2fps because stream_send_frame waited a full 500ms
+    read-timeout per frame for an ack that never comes (herdr acks with
+    silence). With wait_ms=10 and raw RGB frames: ~73fps (NEAREST) / ~62fps
+    (LANCZOS) client-side. The host-terminal repaint is the remaining cap.
+  - ghostty: PNG compress_level=0, draw-then-delete (delete previous AFTER the
+    new frame is transmitted -> no flicker). Client encode: ~150fps at 4x,
+    ~72fps at 6x fullscreen scale.
+
 Usage (host):
-  python3 dev/pmd_watch.py --pane wE:p1X --state tests/scr/exp_0300.state --explore 30
-  python3 dev/pmd_watch.py --pane wE:p1X --state exp_0300 --script "l l l l l d d"
+  python3 dev/pmd_watch.py --pane wE:p21 --state tests/scr/exp_0300.state --explore 30
+  python3 dev/pmd_watch.py --pane wE:p21 --state exp_0300 --script "l l l l l d d"
   python3 dev/pmd_watch.py --engine blocks --state exp_0300 --explore 30
+  python3 dev/pmd_watch.py --pane wE:p21 --fullscreen --state exp_0300 --explore 20
+  python3 dev/pmd_watch.py --follow tests/rl/maze_run.log        # monitor an RL run
 """
 
 from __future__ import annotations
@@ -29,7 +40,9 @@ import argparse
 import io
 import os
 import random
+import re
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -54,19 +67,102 @@ KEYS = {"u": "UP", "d": "DOWN", "l": "LEFT", "r": "RIGHT",
 DLG = ("A", "A", "A", "A", "UP", "UP", "DOWN", "B")      # dialogue: A-heavy + cursor
 CTL = ("RIGHT", "RIGHT", "RIGHT", "RIGHT", "UP", "DOWN", "LEFT", "A", "A", "B")  # walk
 
+HERRD_WAIT_MS = 10  # catch error lines without blocking; 500ms stalled frames to ~2fps
+
+
+# ---------------------------------------------------------------------------
+# ANSI helpers (lightweight; display-width aware so colored rows never wrap)
+# ---------------------------------------------------------------------------
+
+class C:
+    DIM = "\033[2m"; BOLD = "\033[1m"; GREY = "\033[90m"
+    RED = "\033[31m"; GREEN = "\033[32m"; YELLOW = "\033[33m"
+    CYAN = "\033[36m"; MAG = "\033[35m"; RST = "\033[0m"
+
+    @staticmethod
+    def p(s, code):
+        return f"{code}{s}{C.RST}" if code else str(s)
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _disp_w(s: str) -> int:
+    """Visible display width of a (possibly ANSI-colored) string."""
+    return len(_ANSI_RE.sub("", s))
+
+
+def _pad(s: str, w: int) -> str:
+    """Pad (or ANSI-width-truncate) a colored string to exactly w columns."""
+    plain = _ANSI_RE.sub("", s)
+    if len(plain) >= w:
+        # walk chars, drop ANSI codes, cut at display width
+        out = []
+        n = 0
+        for m in re.finditer(r"(\x1b\[[0-9;?]*[ -/]*[@-~])|(.)", s):
+            if m.group(1):
+                out.append(m.group(1))
+            else:
+                if n >= w:
+                    break
+                out.append(m.group(2)); n += 1
+        return "".join(out)
+    return s + " " * (w - len(plain))
+
+
+def _kv(k: str, v, color=C.BOLD) -> str:
+    return f"{C.p(k, C.GREY)} {C.p(str(v), color)}"
+
+
+def _parse_kv(line: str) -> list[tuple[str, str]]:
+    """Pull k=v tokens out of a log line (e.g. 'epoch=12 episode=3 avg_reward=88')."""
+    return [(m.group(1), m.group(2))
+            for m in re.finditer(r"([A-Za-z_][\w]*)=([-\d.]+)", line)]
+
+
+class Box:
+    """A tidy bordered text box (inbox-agent style), width-safe for ANSI."""
+
+    def __init__(self, title: str, width: int):
+        self.width = max(width, 12)
+        inner = self.width - 2
+        tl = _disp_w(title)
+        dashes = max(inner - 2 - tl, 1)  # "┌─ " + title + "─"*dashes + "┐"
+        self.top = C.p("┌─ " + title + "─" * dashes + "┐", C.GREY)
+        self.mid = C.p("├" + "─" * inner + "┤", C.GREY)
+        self.bot = C.p("└" + "─" * inner + "┘", C.GREY)
+
+    def row(self, content: str = "") -> str:
+        return C.p("│", C.GREY) + _pad(content, self.width - 2) + C.p("│", C.GREY)
+
+
+# ---------------------------------------------------------------------------
+# Renderer
+# ---------------------------------------------------------------------------
 
 class Renderer:
     """Streams frames via the chosen engine. No-op if img is None.
 
-    margin_cols reserves the left N columns of the pane for a text-log panel;
+    margin_cols reserves the left N columns of the pane for the text-log panel;
     the image is placed to the RIGHT of them so the overlay never blocks text.
     """
 
-    def __init__(self, engine: str, pane: str | None, margin_cols: int | None = None,
-                 halign: str = "right", fullscreen: bool = False):
+    def __init__(self, engine: str, pane: str | None = None,
+                 margin_cols: int | None = None, halign: str = "right",
+                 fullscreen: bool = False, fmt: str = "rgb",
+                 resize: str = "nearest", clear_pane: bool = True,
+                 stream: bool = True):
+        """stream=False: passive mode (--follow / --view-only) — draw the text
+        panel or clear the screen but do NOT open a pane.graphics.stream, so
+        pmd_watch can sit in the SAME pane as an RL run's own frame renderer
+        without a stream_conflict."""
         self.engine = engine
         self._halign = halign
         self._fullscreen = fullscreen
+        self._fmt = fmt
+        self._resize = Image.LANCZOS if resize == "lanczos" else Image.NEAREST
+        self._pane_id = pane
+        self._stream = stream
         self._g = None
         self._sock = None
         self._seq = 0
@@ -75,11 +171,18 @@ class Renderer:
         self._margin_cols = 0
         self._margin_right = 0
         self._gid = 0  # kitty image id counter (draw-then-delete = no flicker)
+        # fps accounting
+        self._nframes = 0
+        self._total_frames = 0
+        self._fps_t0 = time.time()
+        self._t0 = time.time()
+        self.fps_now = 0.0
+
         if engine == "ghostty":
             from kitty import clear_all, hide_cursor
             hide_cursor()
             clear_all()
-            os.write(sys.stdout.fileno(), b"\x1b[2J\x1b[H")
+            self._wipe_stdout()
             if margin_cols is None:
                 try:
                     width = os.get_terminal_size().columns
@@ -95,16 +198,66 @@ class Renderer:
                 info = self._g.info(pane)
                 self._cw, self._ch = info["cell_width_px"], info["cell_height_px"]
                 self._rect = self._g.pane_rect(pane)
-                self._sock = self._g.stream_open(pane)
-                # auto margin: video column ~55% of the pane (DS is portrait; the
-                # right-aligned image leaves little dead space), text gets the rest.
+                # wipe the pane's terminal text the moment we launch
+                if clear_pane:
+                    self._herdr_clear_pane(pane)
+                if self._stream:
+                    self._sock = self._g.stream_open(pane)
                 text_cols = max(int(self._rect.get("width", 40) * 0.45) + 8, 28)
                 self._margin_cols = max(int(margin_cols) if margin_cols is not None else text_cols, 0)
-                # right safety margin so a right-aligned image isn't clipped (~5%)
-                self._margin_right = max(int(self._rect.get("width", 40) * 0.05), 2)
+                # right safety margin (~10% of pane width: 5% clip safety + 5%
+                # inset so the image sits clear of the pane edge, proportionate
+                # to the pane size)
+                self._margin_right = max(int(self._rect.get("width", 40) * 0.10), 2)
             except Exception as e:
                 print(f"[pmd_watch] herdr stream failed ({e}); disabling rendering", file=sys.stderr)
                 self._g = None
+
+    # -- launch ---------------------------------------------------------
+
+    @staticmethod
+    def _wipe_stdout() -> None:
+        """Clear the current terminal screen + home the cursor."""
+        os.write(sys.stdout.fileno(), b"\x1b[2J\x1b[H")
+
+    @staticmethod
+    def _herdr_clear_pane(pane: str) -> None:
+        """Best-effort screen wipe of the target herdr pane (runs `clear`)."""
+        try:
+            subprocess.run(["herdr", "pane", "run", pane, "clear"],
+                           capture_output=True, timeout=5)
+        except Exception:
+            pass
+
+    def clear(self) -> None:
+        """Screen wipe the moment the stream starts."""
+        if self.engine == "ghostty":
+            from kitty import clear_all, hide_cursor
+            hide_cursor()
+            clear_all()
+            self._wipe_stdout()
+        elif self.engine == "herdr" and self._g is not None:
+            self._herdr_clear_pane(self._pane_id)
+            try:
+                self._g.clear(self._pane_id)  # drop the previous image layer
+            except Exception:
+                pass
+        elif self.engine == "blocks":
+            self._wipe_stdout()
+
+    # -- fps ------------------------------------------------------------
+
+    def _tick(self) -> None:
+        self._nframes += 1
+        self._total_frames += 1
+        now = time.time()
+        dt = now - self._fps_t0
+        if dt >= 1.0:
+            self.fps_now = self._nframes / dt
+            self._nframes = 0
+            self._fps_t0 = now
+
+    # -- per-frame --------------------------------------------------------
 
     def frame(self, pil: Image.Image | None) -> None:
         if pil is None or self.engine == "none":
@@ -115,9 +268,9 @@ class Renderer:
             self._blocks(pil)
         elif self.engine == "herdr" and self._g is not None:
             self._herdr(pil)
+        self._tick()
 
     def _ghostty(self, pil):
-        import io
         from kitty import delete_id, transmit_png
         try:
             cols, rows = os.get_terminal_size()
@@ -125,18 +278,16 @@ class Renderer:
             cols, rows = 80, 24
         out = sys.stdout.buffer
         if self._fullscreen:
-            # maximized image-only: fill the whole terminal
             max_w, max_h = cols * 8, rows * 16 - 1
             scale = min(max_w / pil.width, max_h / pil.height, 8.0)
             out.write(b"\x1b[H")
         else:
-            # two-column: image placed right of the text margin, at the top
             avail = max(cols - self._margin_cols, 1)
             max_w, max_h = avail * 8, (rows - 1) * 16
             scale = min(max_w / pil.width, max_h / pil.height, 4.0)
             out.write(f"\x1b[1;{self._margin_cols + 1}H".encode())
         disp = pil.resize((max(int(pil.width * scale), 1), max(int(pil.height * scale), 1)),
-                          Image.LANCZOS)
+                          self._resize)
         buf = io.BytesIO()
         disp.save(buf, format="PNG", compress_level=0)
         self._gid += 1
@@ -148,21 +299,36 @@ class Renderer:
 
     def _herdr(self, pil):
         try:
-            from herdr_graphics import fit_placement
-            scale = min(
-                (self._rect or {}).get("width", 40) * self._cw / max(pil.width, 1),
-                (self._rect or {}).get("height", 20) * self._ch / max(pil.height, 1), 4.0)
-            w = max(int(pil.width * scale), 1)
-            h = max(int(pil.height * scale), 1)
-            disp = pil.resize((w, h), Image.LANCZOS)
-            buf = io.BytesIO(); disp.save(buf, format="PNG", compress_level=0)
-            placement = fit_placement(self._rect, self._cw, self._ch, disp.width, disp.height,
-                                      margin_cols_left=self._margin_cols,
-                                      margin_cols_right=self._margin_right, halign=self._halign)
+            from herdr_graphics import fit_placement, fit_size
+            # size to the AVAILABLE region (pane minus text margin and right
+            # inset) so fit_placement places it with NO clipping (an image
+            # sized for the full pane and placed into a smaller box is clipped
+            # by herdr -> zoomed crop). fit_size mirrors fit_placement's grid.
+            if self._fullscreen:
+                w, h = fit_size(self._rect, self._cw, self._ch, pil.width, pil.height)
+            else:
+                w, h = fit_size(self._rect, self._cw, self._ch, pil.width, pil.height,
+                                margin_cols_left=self._margin_cols,
+                                margin_cols_right=self._margin_right)
+            disp = pil.resize((w, h), self._resize)
+            if self._fmt == "rgb":
+                data = np.asarray(disp).tobytes()  # no PNG encode: fast
+            else:
+                buf = io.BytesIO(); disp.save(buf, format="PNG", compress_level=0)
+                data = buf.getvalue()
+            if self._fullscreen:
+                # image-only: no margin, centered (fills the pane)
+                placement = fit_placement(self._rect, self._cw, self._ch,
+                                          disp.width, disp.height, halign="center")
+            else:
+                placement = fit_placement(self._rect, self._cw, self._ch, disp.width, disp.height,
+                                          margin_cols_left=self._margin_cols,
+                                          margin_cols_right=self._margin_right, halign=self._halign)
             self._seq += 1
-            self._g.stream_send_frame(self._sock, "png", disp.width, disp.height,
-                                      buf.getvalue(), placement=placement,
-                                      sequence=self._seq, revision=self._seq)
+            self._g.stream_send_frame(self._sock, self._fmt, disp.width, disp.height,
+                                      data, placement=placement,
+                                      sequence=self._seq, revision=self._seq,
+                                      wait_ms=HERRD_WAIT_MS)
         except Exception as e:
             print(f"[pmd_watch] frame err: {e}", file=sys.stderr)
 
@@ -183,30 +349,66 @@ class Renderer:
         sys.stdout.write("\x1b[H" + "\n".join(out) + "\x1b[0m")
         sys.stdout.flush()
 
+    # -- text panel --------------------------------------------------------
+
     def text_panel(self, lines: list[str]) -> None:
-        """Draw the last (rows-1) log lines. herdr/ghostty: left margin columns;
-        blocks: bottom status rows. Disabled in fullscreen (image only)."""
+        """Draw a bordered status box + the log tail. herdr/ghostty: left
+        margin columns; blocks: bottom status rows. Disabled in fullscreen."""
         if not lines or self._fullscreen:
             return
-        if self.engine == "ghostty":
-            try:
-                rows = os.get_terminal_size().lines
-            except Exception:
-                rows = 24
-            cols = max(self._margin_cols, 1)
-            shown = lines[-(rows - 1):]
-            out = [f"\x1b[{i + 1};1H\x1b[K{ln[:cols - 1].ljust(cols - 1)}" for i, ln in enumerate(shown)]
-            sys.stdout.write("".join(out) + "\x1b[0m")
-            sys.stdout.flush()
+        if self.engine == "blocks":
+            self._blocks_panel(lines)
             return
-        if not self._margin_cols or not self._rect or self.engine != "herdr":
+        if self.engine not in ("ghostty", "herdr"):
             return
-        cols = min(self._margin_cols, max(int(self._rect.get("width", 40)), 1))
-        rows = max(int(self._rect.get("height", 20)), 3)
+        try:
+            rows = os.get_terminal_size().lines if self.engine == "ghostty" \
+                else max(int(self._rect.get("height", 20)), 3)
+        except Exception:
+            rows = 24
+        cols = self._margin_cols
+        if cols <= 0:
+            return
         shown = lines[-(rows - 1):]
-        out = [f"\x1b[{i + 1};1H\x1b[K{ln[:cols - 1].ljust(cols - 1)}" for i, ln in enumerate(shown)]
+        # write the box lines, then clear any rows below the box so stale
+        # panel content never lingers
+        out = []
+        for i in range(1, rows):
+            out.append(f"\x1b[{i};1H\x1b[K")
+            if i - 1 < len(shown):
+                out.append(shown[i - 1])
         sys.stdout.write("".join(out) + "\x1b[0m")
         sys.stdout.flush()
+
+    def _blocks_panel(self, lines) -> None:
+        try:
+            cols, rows = os.get_terminal_size()
+        except Exception:
+            cols, rows = 80, 24
+        status = lines[-1] if lines else ""
+        s = _pad(_ANSI_RE.sub("", status)[:cols - 1], cols - 1)
+        sys.stdout.write(f"\x1b[{rows};1H\x1b[K{s}\x1b[0m")
+        sys.stdout.flush()
+
+    # -- status box ---------------------------------------------------------
+
+    def status_box(self, title: str, metrics: list[tuple[str, str]],
+                   tail: list[str], width: int, height: int) -> list[str]:
+        """Build a bordered status box (metrics rows + log tail) as panel lines.
+
+        Returns a list of ANSI-colored lines, ready for text_panel. width and
+        height are the panel box's cell size.
+        """
+        box = Box(title, width)
+        out = [box.top]
+        for k, v in metrics:
+            out.append(box.row(_kv(k, v)))
+        if tail:
+            out.append(box.mid)
+            for ln in tail[-(max(height - len(out) - 1, 0)):]:
+                out.append(box.row(C.p(ln, C.DIM)))
+        out.append(box.bot)
+        return out
 
     def close(self):
         if self.engine == "ghostty":
@@ -221,6 +423,8 @@ class Renderer:
                 self._sock.close()
             except Exception:
                 pass
+        wall = max(time.time() - self._t0, 1e-6)
+        print(f"[pmd_watch] render fps={self.fps_now:.1f} (avg {self._total_frames / wall:.1f} over {wall:.1f}s, {self._total_frames} frames)", file=sys.stderr)
 
 
 def detect_dialogue(img) -> bool:
@@ -230,7 +434,19 @@ def detect_dialogue(img) -> bool:
     return (band.mean(axis=2) < 70).mean() > 0.30 and (band.mean(axis=2) > 180).mean() > 0.01
 
 
+_STOP = False
+
+
+def _sigterm(signum, frame):
+    """SIGTERM (pkill) sets a flag; the drive loop turns it into a clean
+    KeyboardInterrupt once it is back in Python (raising directly from the
+    handler is swallowed when the core is inside a ctypes callback)."""
+    global _STOP
+    _STOP = True
+
+
 def main() -> int:
+    signal.signal(signal.SIGTERM, _sigterm)
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", choices=["herdr", "blocks", "ghostty", "none"], default="herdr")
     ap.add_argument("--pane", default=None)
@@ -245,8 +461,18 @@ def main() -> int:
                     help="reserve this many left columns for the text-log panel "
                          "(default: ~45% of the pane width); image right-aligned beside it")
     ap.add_argument("--fullscreen", action="store_true",
-                    help="demo: maximize the terminal, show ONLY the emulated screen at "
-                         "max fps (no metadata/logs/panel). Implies --engine ghostty.")
+                    help="maximize the image to fill the pane/terminal, show ONLY the "
+                         "emulated screen at max fps (no text panel); clears the screen first")
+    ap.add_argument("--view-only", action="store_true",
+                    help="fullscreen display only: clear the terminal and do NOT open a "
+                         "stream (an external RL agent streams into the pane instead)")
+    ap.add_argument("--format", choices=["png", "rgb"], default="rgb",
+                    help="herdr frame format (rgb = raw bytes, no PNG encode; default)")
+    ap.add_argument("--resize", choices=["nearest", "lanczos"], default="nearest",
+                    help="resize filter (nearest = max fps, lanczos = smoother)")
+    ap.add_argument("--no-clear", action="store_true",
+                    help="do NOT run `clear` in the target herdr pane at launch "
+                         "(use when the pane is not a plain shell)")
     ap.add_argument("--follow", default=None, metavar="LOGFILE",
                     help="passive mode: do NOT drive an emulator; tail the given log file "
                          "(e.g. the single RL agent's) into the text panel live. "
@@ -254,7 +480,6 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.fullscreen:
-        args.engine = "ghostty"
         args.fps = 0.0  # render every iteration (max fps)
 
     if not args.follow:
@@ -268,7 +493,11 @@ def main() -> int:
     rng = random.Random(args.seed)
     script = [KEYS[c] for c in args.script.split()] if args.script else None
 
-    renderer = Renderer(args.engine, args.pane, margin_cols=args.columns, fullscreen=args.fullscreen)
+    renderer = Renderer(args.engine, args.pane, margin_cols=args.columns,
+                        fullscreen=args.fullscreen, fmt=args.format, resize=args.resize,
+                        clear_pane=not args.no_clear,
+                        stream=not (args.follow or args.view_only))
+    renderer.clear()  # screen wipe the moment we launch
     panel_lines: list[str] = []
 
     # -- passive follower: tail the single RL agent's log, no emulator -------------
@@ -281,7 +510,19 @@ def main() -> int:
                         text = fh.read()
                 except (OSError, FileNotFoundError):
                     text = ""
-                renderer.text_panel([l.rstrip() for l in text.splitlines()][-120:])
+                raw = [l.rstrip() for l in text.splitlines()][-120:]
+                metrics: list[tuple[str, str]] = []
+                if raw:
+                    kv = _parse_kv(raw[-1])
+                    if kv:
+                        metrics = [(k, v) for k, v in kv[:8]]
+                if not args.fullscreen:
+                    width = renderer._margin_cols or 40
+                    height = max(int((renderer._rect or {}).get("height", 20)), 6)
+                    panel_lines = renderer.status_box(
+                        f"pmd_watch · follow {Path(args.follow).name} · fps {renderer.fps_now:.0f}",
+                        metrics, raw, width, height)
+                    renderer.text_panel(panel_lines)
                 time.sleep(0.4)
         except KeyboardInterrupt:
             pass
@@ -290,11 +531,24 @@ def main() -> int:
         return 0
 
     print(f"[pmd_watch] engine={args.engine} state={state} "
-          f"fps={args.fps}{' explore' if args.explore else ''}"
+          f"fps={args.fps}{' fullscreen' if args.fullscreen else ''}"
+          f"{' view-only' if args.view_only else ''}"
+          f"{' explore' if args.explore else ''}"
           f"{' script=' + ' '.join(script or []) if script else ''}", flush=True)
 
+    if args.view_only:
+        # external agent streams into the pane; we just cleared the screen
+        try:
+            while True:
+                time.sleep(60)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            renderer.close()
+        return 0
+
     try:
-        from rl.lock import agent_lock
+        from rl.lock import LockHeld, agent_lock
         with agent_lock():  # enforce one-at-a-time emulator ownership
             _drive(renderer, script, rng, state, args, log, panel_lines)
     except LockHeld as e:
@@ -307,6 +561,7 @@ def main() -> int:
 
 
 def _drive(renderer, script, rng, state, args, log, panel_lines):
+    log_tail: list[str] = []  # actual log lines, kept for the panel tail
     try:
         with Emulator(rom_path=ROM, core_path=CORE, quiet_logs=True) as env:
             env.load_state(state.read_bytes())
@@ -319,6 +574,8 @@ def _drive(renderer, script, rng, state, args, log, panel_lines):
             script_i = 0
             last_btn = None
             while True:
+                if _STOP:
+                    raise KeyboardInterrupt
                 btn = None
                 if script is not None and script_i < len(script):
                     btn = script[script_i]; script_i += 1
@@ -337,19 +594,36 @@ def _drive(renderer, script, rng, state, args, log, panel_lines):
                 if time.time() - last_frame > (1.0 / args.fps if args.fps > 0 else 0.0):
                     renderer.frame(env.frame_image())
                     s = reader.read_state()
-                    line = (f"[pmd_watch] step={steps} action={last_btn or '-'} "
+                    on_stairs = s.valid and s.stairs_dist == 0
+                    line = (f"step={steps} action={last_btn or '-'} "
                             f"leader=({s.leader_x},{s.leader_y}) "
                             f"stairs=({s.stairs_x},{s.stairs_y}) d={s.stairs_dist} "
                             f"belly={s.belly}/{s.max_belly} hp={s.hp} "
-                            f"on_stairs={s.valid and s.stairs_dist == 0}")
-                    log.write(line + "\n")
-                    # fullscreen: image only, no terminal clutter (log file only)
+                            f"on_stairs={int(on_stairs)}")
+                    log.write(f"[{time.strftime('%H:%M:%S')}] {line}\n")
+                    log_tail.append(line)
+                    log_tail = log_tail[-40:]
                     if not args.fullscreen:
-                        print(line, flush=True)
-                        panel_lines.append(line.split("] ", 1)[1] if "] " in line else line)
+                        metrics = [
+                            ("step", steps), ("action", last_btn or "-"),
+                            ("fps", f"{renderer.fps_now:.0f}"),
+                            ("leader", f"({s.leader_x},{s.leader_y})"),
+                            ("stairs", f"({s.stairs_x},{s.stairs_y})"), ("dist", s.stairs_dist),
+                            ("belly", f"{s.belly}/{s.max_belly}"), ("hp", s.hp),
+                            ("stairs?", "✓" if on_stairs else "✗"),
+                        ]
+                        width = renderer._margin_cols or 40
+                        height = max(int((renderer._rect or {}).get("height", 20)), 6)
+                        panel_lines = renderer.status_box(
+                            f"pmd_watch · {args.engine} · {renderer._pane_id or ''}",
+                            metrics, log_tail, width, height)
                         renderer.text_panel(panel_lines)
-                    if s.valid and s.stairs_dist == 0:
-                        print(f"[pmd_watch] ON STAIRS after {steps} steps", flush=True) if not args.fullscreen else log.write("ON STAIRS\n")
+                        print(line, flush=True)
+                    if on_stairs:
+                        if not args.fullscreen:
+                            print(f"[pmd_watch] ON STAIRS after {steps} steps", flush=True)
+                        else:
+                            log.write("ON STAIRS\n")
                     last_frame = time.time()
     except KeyboardInterrupt:
         pass
