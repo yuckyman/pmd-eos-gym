@@ -83,7 +83,7 @@ class Renderer:
                 # auto margin: video column ~55% of the pane (DS is portrait; the
                 # right-aligned image leaves little dead space), text gets the rest.
                 if margin_cols is None:
-                    margin_cols = max(int(self._rect.get("width", 40) * 0.45), 20)
+                    margin_cols = max(int(self._rect.get("width", 40) * 0.45) + 8, 28)
                 self._margin_cols = max(int(margin_cols), 0)
             except Exception as e:
                 print(f"[pmd_watch] herdr stream failed ({e}); disabling rendering", file=sys.stderr)
@@ -228,7 +228,8 @@ def main() -> int:
                             f"on_stairs={s.valid and s.stairs_dist == 0}")
                     print(line, flush=True)
                     log.write(line + "\n")
-                    panel_lines.append(line)
+                    # panel lines drop the [pmd_watch] prefix to fit more context
+                    panel_lines.append(line.split("] ", 1)[1] if "] " in line else line)
                     renderer.text_panel(panel_lines)
                     if s.valid and s.stairs_dist == 0:
                         print(f"[pmd_watch] ON STAIRS after {steps} steps", flush=True)
