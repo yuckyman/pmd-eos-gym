@@ -1,6 +1,7 @@
 # rl-mystery-dungeon
 
-An agent learns to play *Pokemon Mystery Dungeon: Explorers of Sky* (US).
+An agent learns to play *Pokemon Mystery Dungeon: Explorers of Sky* (US)
+from start to finish.
 
 The system emulates the game on low-cost hardware. It reads the game state
 from memory. It trains the agent with a form of reinforcement learning.
@@ -8,22 +9,17 @@ from memory. It trains the agent with a form of reinforcement learning.
 The target hardware is a computer that costs from 30 to 50 dollars.
 An example is a Raspberry Pi with a monitor.
 
-This document is the main guide for the project.
+This document is the main guide for the project. It describes the design,
+the method, and the roadmap. Keep this document current.
 
 ---
 
 ## 1. Purpose
 
-The agent explores a dungeon and finds the stairs. It must learn to do this
-on a floor that it has never seen before.
+The agent plays the whole game without user input. It completes missions.
+It clears dungeons. It talks to characters. It buys items in town.
 
-The simulator has three parts:
-
-1. The emulator runs the game without a screen.
-2. The reader gets the game state from memory.
-3. The learner chooses an action and updates its policy.
-
-The user watches the game live in a terminal.
+The final goal is to finish the campaign.
 
 ---
 
@@ -40,8 +36,14 @@ Use these terms with one meaning only.
 | Savestate | A saved copy of the whole game memory. |
 | Policy | The rule that the agent uses to choose an action. |
 | Reward | The number the agent receives after each action. |
-| Episode | One complete attempt to find the stairs. |
+| Episode | One complete attempt at a task. |
 | Epsilon | The chance that the agent acts randomly. |
+| Skill | One task that the agent can do. |
+| Macro | A fixed sequence of buttons for one menu action. |
+| Dungeon skill | The skill to find the stairs and clear a floor. |
+| Combat skill | The skill to fight an enemy. |
+| Loot skill | The skill to pick up a useful item. |
+| Overworld skill | The skill to talk and to move in town. |
 
 ---
 
@@ -176,7 +178,116 @@ The program writes these numbers to the run log.
 
 ---
 
-## 9. Important Files
+## 9. Policy Design
+
+### 9.1 The Base Learner
+
+The agent uses a linear function over tile-coded features. The value of an
+action is a dot product of a weight and a feature vector.
+
+The coded tiles are:
+
+- The leader position. Nearby positions share weights.
+- The stairs position relative to the leader. This value works on any floor.
+- The flag that says the stairs are revealed.
+- The share of the floor that the agent explored.
+
+A later version can use a small neural network. The change is small.
+The environment and the rewards stay the same.
+
+### 9.2 Tile-Coding
+
+Tile-coding covers the state with many offset grids. Each grid is a tiling.
+Each state activates one tile in each tiling. The agent updates the weights
+of the active tiles.
+
+This gives local generalization. A path learned in one area helps a nearby
+area. A concept learned on one floor transfers to another floor.
+
+Ask: why not a plain table?
+
+Answer: a plain table needs almost every state. A dungeon floor has too many
+states. The agent cannot visit them all. A linear function shares weights and
+uses fewer visits.
+
+### 9.3 Multi-Floor Training
+
+The agent trains on several floors. Each episode starts on a new floor.
+The stairs move to a new place on each floor.
+
+This stops the agent from learning one direction. It learns the rule:
+"when I see the stairs, I move toward them."
+
+### 9.4 The Skill Hierarchy
+
+The agent has a set of skills. A high-level policy chooses the skill.
+Each skill is a separate low-level policy.
+
+The skills are:
+
+| Skill | Task |
+|-------|------|
+| Dungeon skill | Find the stairs and clear a floor. |
+| Combat skill | Fight an enemy. |
+| Loot skill | Pick up a useful item. |
+| Overworld skill | Talk to a character and move in town. |
+
+The agent uses the skill that fits the place:
+
+- In the dungeon, the overworld skill is useless.
+- In town, the dungeon skill is useless.
+
+The agent reads the location from memory. It selects the correct skill.
+
+### 9.5 Combat Policy
+
+The combat skill has rules. The agent learns these rules.
+
+- Protect the leader health. Do not take avoidable damage.
+- Attack an enemy before the enemy attacks.
+- Keep the teammate alive.
+- Use a move that has Power Points.
+- Use the move that fits the target.
+
+The reward supports these rules. A move that misses gives a penalty.
+A defeated enemy gives a reward.
+
+### 9.6 Loot Policy
+
+The loot skill has a sense of value. The agent learns what to pick up.
+
+- Fruit and berries have high value. They restore hunger.
+- Money has high value.
+- Sticks and stones have low value.
+
+The agent learns the value from the reward. It does not need a label
+for each item.
+
+### 9.7 The Overworld and Dialogue Channel
+
+The agent has a second observation channel for the overworld.
+
+This channel shows:
+
+- The dialogue text.
+- The menu options.
+- The location.
+- The mission list.
+- The money.
+
+The agent uses macros to do overworld actions. A macro is a fixed button
+sequence. Examples:
+
+- Advance the dialogue text.
+- Select menu option two.
+- Open the mission board.
+- Accept a mission.
+
+The agent learns the strategic choice. The macro does the mechanical work.
+
+---
+
+## 10. Important Files
 
 - `PLAN.md` — the original project plan.
 - `docs/PROGRESS.md` — the progress and the RAM addresses.
@@ -186,7 +297,7 @@ The program writes these numbers to the run log.
 
 ---
 
-## 10. Roadmap
+## 11. Roadmap
 
 ### Stage 1 — Complete
 - The emulator receives the game frames.
@@ -195,21 +306,34 @@ The program writes these numbers to the run log.
 - The agent reaches the stairs on one floor.
 
 ### Stage 2 — In Progress
-- The agent learns to explore with fog of war.
-- The agent trains on multiple floors.
-- The agent learns a general policy for any dungeon floor.
+- Change the learner from a table to a linear function.
+- Use tile-coded features.
+- Train on several floors.
+- Evaluate on a floor that the agent never saw.
 
-### Stage 3 — Next
-- The agent uses attacks and saves Power Points.
-- The agent manages hunger and health.
-- The agent uses items and avoids traps.
+### Stage 3 — Skills in the Dungeon
+- Add the combat skill.
+- Add the loot skill.
+- Combine the dungeon, combat, and loot skills.
+- Reward correct skill use in each context.
 
-### Stage 4 — Deploy
-- The agent runs on a Raspberry Pi with a monitor.
-- The user starts the run with no input.
-- The agent plays the game end to end.
+### Stage 4 — The Overworld
+- Add the overworld and dialogue observation channel.
+- Add the overworld macros.
+- Add the overworld skill.
+- Move between the town and the dungeons.
 
-### Stage 5 — Future
-- Compare agent types: fixed policy, learned policy, and vision policy.
-- Add the option for a larger neural network.
-- Measure the effect of each reward term.
+### Stage 5 — The Skill Hierarchy
+- Add the high-level policy that chooses the skill.
+- Use the location to select the correct skill.
+- Complete missions from start to finish.
+
+### Stage 6 — Deploy
+- Run the agent on a Raspberry Pi with a monitor.
+- Start the run with no input.
+- Watch the agent play end to end.
+
+### Stage 7 — The Campaign
+- Beat the whole campaign.
+- Handle every mission and every dungeon.
+- Measure the finish rate and the time.
