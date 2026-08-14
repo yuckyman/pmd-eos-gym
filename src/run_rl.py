@@ -77,6 +77,20 @@ def main() -> int:
     t_start = time.time()
 
     try:
+        from rl.lock import agent_lock, LockHeld
+        with agent_lock():
+            _train(env, agent, rng, episode_count=episodes, renderer=renderer, t_start=t_start)
+    except LockHeld as e:
+        print(f"[rl] {e}", file=sys.stderr)
+        return 2
+    finally:
+        renderer.close()
+        env.close()
+    return 0
+
+
+def _train(env, agent, rng, *, episode_count, renderer, t_start):
+    try:
         last_frame_t = 0.0
         # --- random baseline (25 episodes; visible so the pane isn't silent) ---
         base_steps = []

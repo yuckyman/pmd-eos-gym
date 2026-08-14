@@ -247,28 +247,66 @@ def main() -> int:
     ap.add_argument("--fullscreen", action="store_true",
                     help="demo: maximize the terminal, show ONLY the emulated screen at "
                          "max fps (no metadata/logs/panel). Implies --engine ghostty.")
+    ap.add_argument("--follow", default=None, metavar="LOGFILE",
+                    help="passive mode: do NOT drive an emulator; tail the given log file "
+                         "(e.g. the single RL agent's) into the text panel live. "
+                         "Honors the one-at-a-time rule (never drives an emulator).")
     args = ap.parse_args()
-
-    state = Path(args.state) if os.sep in args.state else BASE / args.state
-    if not state.suffix:
-        state = state.with_suffix(".state")
-    if not state.is_file():
-        print(f"state not found: {state}", file=sys.stderr)
-        return 1
-    log = open(Path(__file__).parent.parent / args.log, "w", buffering=1)
-    rng = random.Random(args.seed)
-    script = [KEYS[c] for c in args.script.split()] if args.script else None
 
     if args.fullscreen:
         args.engine = "ghostty"
         args.fps = 0.0  # render every iteration (max fps)
 
+    if not args.follow:
+        state = Path(args.state) if os.sep in args.state else BASE / args.state
+        if not state.suffix:
+            state = state.with_suffix(".state")
+        if not state.is_file():
+            print(f"state not found: {state}", file=sys.stderr)
+            return 1
+    log = open(Path(__file__).parent.parent / args.log, "w", buffering=1)
+    rng = random.Random(args.seed)
+    script = [KEYS[c] for c in args.script.split()] if args.script else None
+
     renderer = Renderer(args.engine, args.pane, margin_cols=args.columns, fullscreen=args.fullscreen)
     panel_lines: list[str] = []
+
+    # -- passive follower: tail the single RL agent's log, no emulator -------------
+    if args.follow:
+        print(f"[pmd_watch] FOLLOWING {args.follow} (passive; no emulator)", flush=True)
+        try:
+            while True:
+                try:
+                    with open(args.follow) as fh:
+                        text = fh.read()
+                except (OSError, FileNotFoundError):
+                    text = ""
+                renderer.text_panel([l.rstrip() for l in text.splitlines()][-120:])
+                time.sleep(0.4)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            renderer.close()
+        return 0
+
     print(f"[pmd_watch] engine={args.engine} state={state} "
           f"fps={args.fps}{' explore' if args.explore else ''}"
           f"{' script=' + ' '.join(script or []) if script else ''}", flush=True)
 
+    try:
+        from rl.lock import agent_lock
+        with agent_lock():  # enforce one-at-a-time emulator ownership
+            _drive(renderer, script, rng, state, args, log, panel_lines)
+    except LockHeld as e:
+        print(f"[pmd_watch] {e}", file=sys.stderr)
+        return 2
+    finally:
+        renderer.close()
+        log.close()
+    return 0
+
+
+def _drive(renderer, script, rng, state, args, log, panel_lines):
     try:
         with Emulator(rom_path=ROM, core_path=CORE, quiet_logs=True) as env:
             env.load_state(state.read_bytes())

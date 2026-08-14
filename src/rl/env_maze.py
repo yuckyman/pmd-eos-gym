@@ -29,7 +29,9 @@ from environment.game_state import (
     GameStateReader,
 )
 
-ACTIONS = ("UP", "DOWN", "LEFT", "RIGHT")
+ACTIONS = ("UP", "DOWN", "LEFT", "RIGHT", "MOVE1", "MOVE2", "MOVE3", "MOVE4")
+MOVE_ACTION_BASE = 4
+MOVES_COUNT = 4
 # button -> (dx, dy) tile offset (grid is [y][x], leader pos is (x, y))
 _DIR_BTN = (("DOWN", (0, 1)), ("RIGHT", (1, 0)), ("UP", (0, -1)), ("LEFT", (-1, 0)))
 _BTN_DX = {"UP": 0, "DOWN": 0, "LEFT": -1, "RIGHT": 1}
@@ -101,17 +103,23 @@ class MazeEnv:
         if self._emu is None:
             raise RuntimeError("call reset() first")
         g = self._emu.gamepad
-        btn = ACTIONS[action]
-        before = (self._reader.read_state().leader_x, self._reader.read_state().leader_y)
-        g.press(btn)
-        self._emu.run_frames(self.action_repeat)
-        g.release_all()
-        self._emu.run_frames(SETTLE_FRAMES)
+        if action < MOVE_ACTION_BASE:
+            btn = ACTIONS[action]
+            before = (self._reader.read_state().leader_x, self._reader.read_state().leader_y)
+            g.press(btn)
+            self._emu.run_frames(self.action_repeat)
+            g.release_all()
+            self._emu.run_frames(SETTLE_FRAMES)
+            moved = True  # refined below
+            s = self._reader.read_state()
+            moved = (s.leader_x, s.leader_y) != before
+        else:
+            self.use_move(action - MOVE_ACTION_BASE)
+            moved = True
+            s = self._reader.read_state()
         self.steps += 1
 
         grid = self._reader.map_grid()
-        s = self._reader.read_state()
-        moved = (s.leader_x, s.leader_y) != before
         self.revealed = self._revealed_walkable_count(grid)
         novelty = max(0, self.revealed - self._prev_revealed)
         self._prev_revealed = self.revealed
@@ -218,8 +226,7 @@ class MazeEnv:
         tap("X")
         tap("X")
         self._emu.run_frames(MOVE_SETTLE)
-        self._move_cursor = n
-        self.steps += 1  # a turn-consuming action
+        self._move_cursor = n  # step() accounts the turn
 
     # -- observation ------------------------------------------------------
 

@@ -50,11 +50,12 @@ CELL_X, CELL_Y = 8, 8  # coarse position buckets
 DX_BUCKETS = 5  # quantized dx/dy to revealed stairs
 FRAC_BUCKETS = 10
 N_STATES = CELL_X * CELL_Y * 2 * DX_BUCKETS * DX_BUCKETS * FRAC_BUCKETS
+N_ACTIONS = 8  # UP/DOWN/LEFT/RIGHT + MOVE1..MOVE4
 
 LR = 0.2
 GAMMA = 0.95
 EPS_START = 0.4
-EPS_END = 0.02
+EPS_END = 0.05
 EPS_DECAY = 0.99
 
 
@@ -90,12 +91,12 @@ def observed_state(env, grid: np.ndarray, s) -> int:
 
 class TabularQ:
     def __init__(self) -> None:
-        self.q = np.zeros((N_STATES, 4), dtype=np.float64)
+        self.q = np.zeros((N_STATES, N_ACTIONS), dtype=np.float64)
         self.eps = EPS_START
 
     def choose(self, st: int, rng: np.random.Generator) -> int:
         if rng.random() < self.eps:
-            return int(rng.integers(4))
+            return int(rng.integers(N_ACTIONS))
         return int(np.argmax(self.q[st]))
 
     def update(self, st, a, r, st1, done: bool) -> None:
@@ -113,12 +114,11 @@ def run_episode(env: MazeEnv, agent, mode: str, max_steps: int, rng,
     grid = env._reader.map_grid()
     s = env._reader.read_state()
     st = observed_state(env, grid, s)
-    steps = 0
     total_r = 0.0
-    info = {"on_stairs": False, "explored_frac": 0.0}
-    while steps < max_steps:
+    info = {"on_stairs": False, "explored_frac": 0.0, "steps": 0}
+    while info["steps"] < max_steps:
         if mode == "random":
-            a = int(rng.integers(4))
+            a = int(rng.integers(8))  # 8 actions incl. moves
         elif mode == "frontier":
             move = explorer.next_move(grid, (s.leader_x, s.leader_y))
             if move is None:
@@ -135,26 +135,28 @@ def run_episode(env: MazeEnv, agent, mode: str, max_steps: int, rng,
             a = agent.choose(st, rng)
         obs, r, done, info = env.step(a)
         total_r += r
-        steps += 1
         if mode == "frontier" and not info["moved"] and not done:
-            # blocked (wall/enemy): try the other directions for progress
-            fought = False
-            for alt in range(4):
-                if alt == a:
-                    continue
-                obs, r, done, info = env.step(alt)
-                total_r += r
-                steps += 1
-                if info["moved"]:
-                    break
-                fought = True  # also blocked here
-            if not info["moved"] and not done and fought:
-                # likely an enemy in the corridor: fight it with Tackle (move 1)
-                for _ in range(3):
+            # blocked: is an enemy sitting on the requested tile?
+            enemy_on_target = any(
+                e[2] == move[0] and e[3] == move[1]
+                for e in env._reader.enemies()
+            )
+            if enemy_on_target:
+                # corridor blocked by an enemy: fight it with Tackle (move 1);
+                # the leader just bumped toward it, so it faces the enemy
+                for _ in range(5):
                     env.use_move(0)
-                    obs, r, done, info = env.step(a)
+                    obs, r, done, info = env.step(a)  # re-attempt the blocked dir
                     total_r += r
-                    steps += 1
+                    if info["moved"] or done:
+                        break
+            else:
+                # wall: try the other directions for progress
+                for alt in range(4):
+                    if alt == a:
+                        continue
+                    obs, r, done, info = env.step(alt)
+                    total_r += r
                     if info["moved"] or done:
                         break
         grid = env._reader.map_grid()
@@ -167,7 +169,7 @@ def run_episode(env: MazeEnv, agent, mode: str, max_steps: int, rng,
             break
     return {
         "reach": int(bool(info.get("on_stairs"))),
-        "steps": steps,
+        "steps": info["steps"],
         "explored": info["explored_frac"],
         "total_r": total_r,
     }
@@ -208,21 +210,22 @@ def main() -> int:
          f"max_steps={args.max_steps}", fh)
     rng = np.random.default_rng(0)
 
-    def make_env(state_path: str) -> MazeEnv:
+    def make_env(state_path: str, max_steps: int | None = None) -> MazeEnv:
         return MazeEnv(state_path=state_path, rom_path=ROM, core_path=CORE,
-                       max_steps=args.max_steps)
+                       max_steps=max_steps or args.max_steps)
 
     # ---- baselines ----------------------------------------------------
     _log("\n-- baselines (per floor) --", fh)
     base = {}
+    frontier_max = args.max_steps * 2  # frontier fights blockers: generous budget
     for name, path in (("floor_1", FLOOR_1), ("floor_2", FLOOR_2)):
-        env = make_env(path)
+        env = make_env(path, frontier_max)
         try:
             rand = evaluate(env, "random", 10, args.max_steps, rng)
             _log(f"[{name}] random: reach={rand['reach_pct']:.0f}% "
                  f"steps={rand['avg_steps']:.0f} explored={rand['avg_explored_pct']:.0f}%",
                  fh)
-            front = evaluate(env, "frontier", 1, args.max_steps, rng)
+            front = evaluate(env, "frontier", 1, frontier_max, rng)
             _log(f"[{name}] frontier: reach={front['reach_pct']:.0f}% "
                  f"steps={front['avg_steps']:.0f} explored={front['avg_explored_pct']:.0f}%",
                  fh)
