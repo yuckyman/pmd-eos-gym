@@ -40,7 +40,7 @@ from rl.env_maze import ACTIONS, MazeEnv  # noqa: E402
 
 CORE = "dev/core-macos/melondsds_libretro.dylib"
 ROM = "roms/pmdsky.us.nds"
-FLOOR_1 = "tests/scr/floor_1.state"
+FLOOR_1 = "tests/scr/exp_0300.state"  # floor 1, leader 7 tiles from stairs (floor_1.state starts ON the stairs = degenerate)
 FLOOR_2 = "tests/scr/floor_2.state"
 LOG_PATH = "tests/rl/maze_run.log"
 Q_PATH = "tests/rl/maze_q.npy"
@@ -63,6 +63,44 @@ def _log(line: str, fh) -> None:
     print(line, flush=True)
     fh.write(line + "\n")
     fh.flush()
+
+
+def bfs_to(grid: np.ndarray, start: tuple[int, int], target: tuple[int, int]):
+    """BFS over revealed walkable tiles; return the first (x, y) step toward
+    target, or None. Same conventions as FrontierExplorer (grid[y][x])."""
+    from collections import deque
+
+    rows, cols = 32, 56
+    sx, sy = start[0], start[1]
+    tx, ty = target[0], target[1]
+    if not (0 <= sx < cols and 0 <= sy < rows):
+        return None
+
+    def rw(y, x):
+        return 0 <= y < rows and 0 <= x < cols \
+            and int(grid[y, x, 0]) == 1 and bool(grid[y, x, 2])
+
+    if not rw(ty, tx):
+        return None
+    parent = {(sy, sx): None}
+    q = deque([(sy, sx)])
+    found = None
+    while q:
+        cy, cx = q.popleft()
+        if (cy, cx) == (ty, tx):
+            found = (cy, cx)
+            break
+        for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+            nxt = (cy + dy, cx + dx)
+            if rw(*nxt) and nxt not in parent:
+                parent[nxt] = (cy, cx)
+                q.append(nxt)
+    if found is None:
+        return None
+    step = found
+    while parent[step] != (sy, sx):
+        step = parent[step]
+    return (step[1], step[0])
 
 
 def build_state(grid: np.ndarray, s, explored_frac: float) -> int:
@@ -108,7 +146,7 @@ class TabularQ:
 
 
 def run_episode(env: MazeEnv, agent, mode: str, max_steps: int, rng,
-                explorer=None) -> dict:
+                explorer=None, renderer=None) -> dict:
     """mode: 'q' (choose via agent, update), 'random', 'frontier'."""
     env.reset()
     grid = env._reader.map_grid()
@@ -116,25 +154,54 @@ def run_episode(env: MazeEnv, agent, mode: str, max_steps: int, rng,
     st = observed_state(env, grid, s)
     total_r = 0.0
     info = {"on_stairs": False, "explored_frac": 0.0, "steps": 0}
+    last_moved_step = 0
+    rows, cols = 32, 56
+    hp0 = s.hp or 0
+    belly0 = s.belly or 0
+    prev_hp, prev_belly = hp0, belly0
+    hp_lost = belly_lost = moves_used = 0
+    _last_rend = 0.0
     while info["steps"] < max_steps:
         if mode == "random":
             a = int(rng.integers(8))  # 8 actions incl. moves
         elif mode == "frontier":
             move = explorer.next_move(grid, (s.leader_x, s.leader_y))
+            # stall fallback: if the map-only frontier stalls (blocked corridor
+            # by an enemy), head straight to the revealed stairs
+            sx, sy = s.stairs_x, s.stairs_y
+            stairs_rev = bool(grid[sy, sx, 2]) if (0 <= sx < cols and 0 <= sy < rows) else False
+            stall = (info["steps"] - last_moved_step) > 15
+            if move is None or (stairs_rev and stall):
+                if stairs_rev:
+                    step_to = bfs_to(grid, (s.leader_x, s.leader_y), (sx, sy))
+                    if step_to is not None:
+                        move = step_to
             if move is None:
-                break  # fully explored / no path -> give up
+                break  # nothing to explore/reach
             dx, dy = move[0] - s.leader_x, move[1] - s.leader_y
             btn = {(-1, 0): "LEFT", (1, 0): "RIGHT", (0, -1): "UP",
                    (0, 1): "DOWN"}.get((dx, dy))
             if btn is None:
                 break
-            # enemies can block a tile (bump = attack, no movement); try the
-            # requested direction first, then fall back to the other three
             a = {"UP": 0, "DOWN": 1, "LEFT": 2, "RIGHT": 3}[btn]
         else:  # q
             a = agent.choose(st, rng)
         obs, r, done, info = env.step(a)
         total_r += r
+        if info["moved"]:
+            last_moved_step = info["steps"]
+        # per-step performance metrics
+        cur = info["state"]
+        if cur.hp is not None and prev_hp is not None and cur.hp < prev_hp:
+            hp_lost += prev_hp - cur.hp
+        if cur.belly is not None and prev_belly is not None and cur.belly < prev_belly:
+            belly_lost += prev_belly - cur.belly
+        prev_hp, prev_belly = cur.hp, cur.belly
+        if isinstance(a, int) and a >= 4:
+            moves_used += 1
+        if renderer is not None and time.time() - _last_rend > 0.3:
+            renderer.frame(env.frame())
+            _last_rend = time.time()
         if mode == "frontier" and not info["moved"] and not done:
             # blocked: is an enemy sitting on the requested tile?
             enemy_on_target = any(
@@ -172,14 +239,21 @@ def run_episode(env: MazeEnv, agent, mode: str, max_steps: int, rng,
         "steps": info["steps"],
         "explored": info["explored_frac"],
         "total_r": total_r,
+        "hp_lost": hp_lost,
+        "belly_lost": belly_lost,
+        "moves_used": moves_used,
+        "modal_exits": info.get("modal_exits", 0),
+        "failed_moves": info.get("failed_moves", 0),
+        "hp0": hp0,
+        "belly0": belly0,
     }
 
 
 def evaluate(env: MazeEnv, mode: str, n_eps: int, max_steps: int, rng,
-             agent=None) -> dict:
+             agent=None, renderer=None) -> dict:
     """Run n_eps deterministic-ish episodes (random is averaged)."""
     explorer = FrontierExplorer() if mode == "frontier" else None
-    res = [run_episode(env, agent, mode, max_steps, rng, explorer)
+    res = [run_episode(env, agent, mode, max_steps, rng, explorer, renderer)
            for _ in range(n_eps)]
     reach = sum(r["reach"] for r in res) / len(res)
     reached_steps = [r["steps"] for r in res if r["reach"]]
@@ -190,6 +264,13 @@ def evaluate(env: MazeEnv, mode: str, n_eps: int, max_steps: int, rng,
         "avg_explored_pct": 100.0 * np.mean([r["explored"] for r in res]),
         "avg_reward": np.mean([r["total_r"] for r in res]),
         "n_eps": n_eps,
+        "total_steps": sum(r["steps"] for r in res),
+        "total_hp_lost": sum(r["hp_lost"] for r in res),
+        "total_belly_lost": sum(r["belly_lost"] for r in res),
+        "total_moves": sum(r["moves_used"] for r in res),
+        "total_modal_exits": sum(r.get("modal_exits", 0) for r in res),
+        "total_failed_moves": sum(r.get("failed_moves", 0) for r in res),
+        "res": res,
     }
 
 
@@ -202,7 +283,18 @@ def main() -> int:
     ap.add_argument("--max-steps", type=int, default=600)
     ap.add_argument("--eval-eps", type=int, default=3,
                     help="eval episodes (random uses more)")
+    ap.add_argument("--render", action="store_true",
+                    help="stream frames to a herdr pane during training")
+    ap.add_argument("--pane", default=None, help="herdr pane id for --render")
     args = ap.parse_args()
+
+    from rl.lock import acquire as _acq, release as _rel
+    _acq()  # one-at-a-time: refuse if another RL process runs
+    renderer = None
+    if args.render:
+        from rl.render import RenderMode, Renderer
+        renderer = Renderer(mode=RenderMode.BARE, pane=args.pane)
+        print(f"[run_maze] rendering to pane {args.pane}", flush=True)
 
     fh = open(LOG_PATH, "a")
     _log(f"\n===== maze generalization run {time.strftime('%Y-%m-%d %H:%M:%S')} =====", fh)
@@ -221,11 +313,11 @@ def main() -> int:
     for name, path in (("floor_1", FLOOR_1), ("floor_2", FLOOR_2)):
         env = make_env(path, frontier_max)
         try:
-            rand = evaluate(env, "random", 10, args.max_steps, rng)
+            rand = evaluate(env, "random", 10, args.max_steps, rng, renderer=renderer)
             _log(f"[{name}] random: reach={rand['reach_pct']:.0f}% "
                  f"steps={rand['avg_steps']:.0f} explored={rand['avg_explored_pct']:.0f}%",
                  fh)
-            front = evaluate(env, "frontier", 1, frontier_max, rng)
+            front = evaluate(env, "frontier", 1, frontier_max, rng, renderer=renderer)
             _log(f"[{name}] frontier: reach={front['reach_pct']:.0f}% "
                  f"steps={front['avg_steps']:.0f} explored={front['avg_explored_pct']:.0f}%",
                  fh)
@@ -240,7 +332,7 @@ def main() -> int:
     t0 = time.time()
     try:
         for ep in range(1, args.episodes + 1):
-            res = run_episode(env, agent, "q", args.max_steps, rng)
+            res = run_episode(env, agent, "q", args.max_steps, rng, renderer=renderer)
             agent.decay()
             if ep % 10 == 0 or ep == 1:
                 _log(f"  ep {ep:3d} reward={res['total_r']:8.1f} "
@@ -262,7 +354,7 @@ def main() -> int:
     for name, path in (("floor_1", FLOOR_1), ("floor_2", FLOOR_2)):
         env = make_env(path)
         try:
-            ev = evaluate(env, "q", args.eval_eps, args.max_steps, rng, agent)
+            ev = evaluate(env, "q", args.eval_eps, args.max_steps, rng, agent, renderer=renderer)
             evals[name] = ev
             _log(f"[{name}] Q(greedy): reach={ev['reach_pct']:.0f}% "
                  f"steps={ev['avg_steps']:.0f} explored={ev['avg_explored_pct']:.0f}% "
@@ -277,6 +369,28 @@ def main() -> int:
         _log(f"{name}: random={b['random']['reach_pct']:.0f}%/{b['random']['avg_steps']:.0f}/{b['random']['avg_explored_pct']:.0f}% | "
              f"frontier={b['frontier']['reach_pct']:.0f}%/{b['frontier']['avg_steps']:.0f}/{b['frontier']['avg_explored_pct']:.0f}% | "
              f"Q={q['reach_pct']:.0f}%/{q['avg_steps']:.0f}/{q['avg_explored_pct']:.0f}%", fh)
+
+    _log("\n-- performance metrics (Q greedy eval) --", fh)
+    for name in ("floor_1", "floor_2"):
+        q = evals[name]
+        n = max(q["n_eps"], 1)
+        steps = q["total_steps"]; hp = q["total_hp_lost"]; belly = q["total_belly_lost"]
+        moves = q["total_moves"]; reached = q["res"]
+        steps_clear = [r["steps"] for r in reached if r["reach"]]
+        hp_per = hp / max(steps, 1)
+        belly_per = belly / max(steps, 1)
+        moves_per = moves / n
+        clear_avg = (sum(steps_clear) / len(steps_clear)) if steps_clear else float("nan")
+        _log(f"[{name}] steps_to_floor_clear(avg)={clear_avg:.1f} | "
+             f"dungeon_clearing_total_steps={steps} | "
+             f"total_hp_lost={hp} (hp/step={hp_per:.3f}) | "
+             f"total_hunger_gained={belly} (belly/step={belly_per:.3f}) | "
+             f"moves_used/ep={moves_per:.1f} | modal_exits={q['total_modal_exits']} | "
+             f"failed_moves={q['total_failed_moves']} | "
+             f"n_eps={n}", fh)
+    if renderer is not None:
+        renderer.close()
+    _rel()
     fh.close()
     return 0
 

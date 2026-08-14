@@ -40,6 +40,10 @@ _BTN_DY = {"UP": -1, "DOWN": 1, "LEFT": 0, "RIGHT": 0}
 EXPLORE_REWARD = 1.0  # per newly revealed walkable tile
 STAIRS_REWARD = 100.0
 STEP_PENALTY = -0.1
+MODAL_THRESHOLD = 4   # consecutive non-moves before we assume a menu/modal
+MODAL_PENALTY = -2.0  # stuck in a menu is unproductive -> penalize
+MISS_PENALTY = -3.0    # move used (PP spent) but no enemy damaged -> wasted
+MOVE_RANGE_HINT = 4    # enemies within this many tiles count as 'in range'
 SETTLE_FRAMES = 12  # current_active_entity is null for ~10f after an action
 UNSTICK_B_PRESSES = 3
 UNSTICK_MAX_A_PRESSES = 12
@@ -90,6 +94,9 @@ class MazeEnv:
         self._reader = GameStateReader(self._emu.memory)
         self._m = self._emu.memory
         self.steps = 0
+        self._stuck = 0
+        self._modal_exits = 0
+        self._failed_moves = 0
         self._move_cursor = 0  # fresh savestate => menu cursor back at move 1
         self._unstick()
         self._step_off_stairs()
@@ -113,10 +120,41 @@ class MazeEnv:
             moved = True  # refined below
             s = self._reader.read_state()
             moved = (s.leader_x, s.leader_y) != before
+            if not moved:
+                # already_acted freeze guard: a press that doesn't register can
+                # leave the leader stuck (already_acted=1). Give the turn extra
+                # settle frames so it completes, then re-check.
+                self._emu.run_frames(24)
+                s = self._reader.read_state()
+                moved = (s.leader_x, s.leader_y) != before
+            modal_penalty = 0.0
+            if moved:
+                self._stuck = 0
+            else:
+                self._stuck += 1
+                if self._stuck >= MODAL_THRESHOLD:
+                    # Leader frozen => almost certainly inside a menu/modal (e.g. the
+                    # X move-switching menu). Exit it with B and penalize — time in
+                    # menus is unproductive for exploring the dungeon.
+                    self._stuck = 0
+                    self._modal_exits += 1
+                    g.press("B"); self._emu.run_frames(8); g.release_all()
+                    self._emu.run_frames(SETTLE_FRAMES)
+                    modal_penalty = MODAL_PENALTY
         else:
+            # move action: detect a FAILED move = PP spent but no enemy damaged
+            sb = self._reader.read_state()
+            pp_before = sum(sb.move_pps)
+            hp_before = sum(e[1] for e in self._reader.enemies())
             self.use_move(action - MOVE_ACTION_BASE)
             moved = True
             s = self._reader.read_state()
+            pp_after = sum(s.move_pps)
+            hp_after = sum(e[1] for e in self._reader.enemies())
+            miss = bool(pp_after < pp_before and hp_after >= hp_before)
+            modal_penalty = MISS_PENALTY if miss else 0.0
+            if miss:
+                self._failed_moves += 1
         self.steps += 1
 
         grid = self._reader.map_grid()
@@ -127,12 +165,15 @@ class MazeEnv:
         on_stairs = bool(s.valid and s.stairs_dist == 0)
         done = bool(on_stairs or s.stepped_on_stairs or s.end_floor
                     or self.steps >= self.max_steps)
-        reward = EXPLORE_REWARD * novelty + (STAIRS_REWARD if on_stairs else 0.0)
+        reward = (EXPLORE_REWARD * novelty + (STAIRS_REWARD if on_stairs else 0.0)
+                  + modal_penalty)
         if not done:
             reward += STEP_PENALTY  # STEP_PENALTY is -0.1
         obs = self._observe(grid, s)
         info = {
             "steps": self.steps,
+            "modal_exits": self._modal_exits,
+            "failed_moves": self._failed_moves,
             "state": s,
             "moved": moved,
             "novelty": novelty,
