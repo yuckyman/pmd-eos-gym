@@ -66,8 +66,10 @@ class MazeEnv:
         core_path: str = "/opt/cores/melondsds_libretro.so",
         action_repeat: int = 16,
         max_steps: int = 600,
+        actions: str = "full",
     ) -> None:
         self.state_path = state_path
+        self.n_actions = 4 if actions == "movement" else 8
         self.action_repeat = action_repeat
         self.max_steps = max_steps
         self._rom = rom_path

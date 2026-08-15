@@ -51,7 +51,8 @@ CELL_X, CELL_Y = 8, 8  # coarse position buckets
 DX_BUCKETS = 5  # quantized dx/dy to revealed stairs
 FRAC_BUCKETS = 10
 N_STATES = CELL_X * CELL_Y * 2 * DX_BUCKETS * DX_BUCKETS * FRAC_BUCKETS
-N_ACTIONS = 8  # UP/DOWN/LEFT/RIGHT + MOVE1..MOVE4
+N_ACTIONS = 8  # full: UP/DOWN/LEFT/RIGHT + MOVE1..MOVE4 (movement-only uses 4)
+N_ACTIONS_RUNTIME = 8  # set by main() based on --actions
 
 LR = 0.2
 GAMMA = 0.95
@@ -187,7 +188,7 @@ def run_episode(env: MazeEnv, agent, mode: str, max_steps: int, rng,
     _last_rend = 0.0
     while info["steps"] < max_steps:
         if mode == "random":
-            a = int(rng.integers(8))  # 8 actions incl. moves
+            a = int(rng.integers(N_ACTIONS_RUNTIME))  # random over the active action space
         elif mode == "frontier":
             move = explorer.next_move(grid, (s.leader_x, s.leader_y))
             # stall fallback: if the map-only frontier stalls (blocked corridor
@@ -310,6 +311,8 @@ def main() -> int:
     ap.add_argument("--render", action="store_true",
                     help="stream frames to a herdr pane during training")
     ap.add_argument("--pane", default=None, help="herdr pane id for --render")
+    ap.add_argument("--actions", choices=["full", "movement"], default="movement",
+                    help="movement = 4 directions only (no MOVE menu actions)")
     ap.add_argument("--learner", choices=["tabular", "linear"], default="linear",
                     help="Q learner: linear (tile-coded, generalizes) or tabular (baseline)")
     args = ap.parse_args()
@@ -327,10 +330,13 @@ def main() -> int:
     _log(f"train episodes={args.episodes} budget={args.budget_min}min "
          f"max_steps={args.max_steps}", fh)
     rng = np.random.default_rng(0)
+    global N_ACTIONS_RUNTIME
+    n_actions = 4 if args.actions == "movement" else N_ACTIONS
+    N_ACTIONS_RUNTIME = n_actions
 
     def make_env(state_path: str, max_steps: int | None = None) -> MazeEnv:
         return MazeEnv(state_path=state_path, rom_path=ROM, core_path=CORE,
-                       max_steps=max_steps or args.max_steps)
+                       max_steps=max_steps or args.max_steps, actions=args.actions)
 
     # ---- baselines ----------------------------------------------------
     _log("\n-- baselines (per floor) --", fh)
@@ -355,10 +361,10 @@ def main() -> int:
     _log(f"\n-- training {args.learner} Q on floor_1 ({args.episodes} eps) --", fh)
     if args.learner == "linear":
         from rl.linear_q import TileCodedQ
-        agent = TileCodedQ(N_ACTIONS)
+        agent = TileCodedQ(n_actions)
         state_builder = observed_features
     else:
-        agent = TabularQ()
+        agent = TabularQ()  # tabular shape uses N_ACTIONS internally
         state_builder = observed_state
     env = make_env(FLOOR_1)
     t0 = time.time()

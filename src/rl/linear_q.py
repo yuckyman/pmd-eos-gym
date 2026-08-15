@@ -51,58 +51,66 @@ class TileCodedQ:
 
     # -- feature builder -------------------------------------------------
 
-    def features(self, state) -> np.ndarray:
-        """Sketch / dict-like state -> sparse-indicator feature vector.
+    def state_key(self, state):
+        return (state.leader_x, state.leader_y, state.stairs_revealed,
+                state.dx, state.dy, state.frac_bucket)
 
-        ``state`` carries: leader_x, leader_y, stairs_x, stairs_y,
-        stairs_revealed (bool), explored_frac (0..1).
+    def active(self, state) -> np.ndarray:
+        """SPARSE + CACHED: the ~N_TILINGS*5 active feature indices for a state.
+
+        We never materialize the dense 1096-dim vector. Q(s,a) and updates only
+        touch the active indices, so everything is ~20-element ops. The index
+        list depends only on the state -> cache it (states are revisited a lot).
         """
-        key = (state.leader_x, state.leader_y, state.stairs_revealed,
-               state.dx, state.dy, state.frac_bucket)
+        key = self.state_key(state)
         if key in self._cache:
             return self._cache[key]
-        v = np.zeros(N_FEATURES)
+        xs = GRID_W + POS_TILE - 1
+        x_tiles = xs // POS_TILE
+        ys = GRID_H + POS_TILE - 1
+        y_tiles = ys // POS_TILE
+        pos_feats = x_tiles * y_tiles
+        dx_tiles = 2 * (GRID_W // DIST_TILE) + 1
+        dy_tiles = 2 * (GRID_H // DIST_TILE) + 1
+        idxs = np.empty(N_TILINGS * 5, dtype=np.int64)
         for t in range(N_TILINGS):
             base = t * _PER_TILING
-            # offset this tiling (semi-random but fixed)
             ox, oy = (t * 5) % POS_TILE, (t * 3) % POS_TILE
-            px = min((state.leader_x + ox) // POS_TILE, (GRID_W + POS_TILE - 1) // POS_TILE - 1)
-            py = min((state.leader_y + oy) // POS_TILE, (GRID_H + POS_TILE - 1) // POS_TILE - 1)
-            x_tiles = (GRID_W + POS_TILE - 1) // POS_TILE
-            pos_idx = base + py * x_tiles + px
-            v[pos_idx] += 1.0
-            # stairs-revealed bit folded in after position tiles
-            off = base + ((GRID_W + POS_TILE - 1) // POS_TILE) * ((GRID_H + POS_TILE - 1) // POS_TILE)
-            v[off + int(state.stairs_revealed)] += 1.0
-            # stairs-relative dx/dy
-            dx_tiles = 2 * (GRID_W // DIST_TILE) + 1
-            dy_tiles = 2 * (GRID_H // DIST_TILE) + 1
-            off2 = off + REVEALED_BITS
-            v[off2 + (state.dx + GRID_W // DIST_TILE)] += 1.0
-            v[off2 + dx_tiles + (state.dy + GRID_H // DIST_TILE)] += 1.0
-            # explored-fraction bucket (after position + revealed + dx + dy)
-            v[off2 + dx_tiles + dy_tiles + state.frac_bucket] += 1.0
-        self._cache[key] = v
-        return v
+            px = min((state.leader_x + ox) // POS_TILE, x_tiles - 1)
+            py = min((state.leader_y + oy) // POS_TILE, y_tiles - 1)
+            j = t * 5
+            idxs[j]   = base + py * x_tiles + px
+            idxs[j+1] = base + pos_feats + int(state.stairs_revealed)
+            off2 = base + pos_feats + REVEALED_BITS
+            idxs[j+2] = off2 + (state.dx + GRID_W // DIST_TILE)
+            idxs[j+3] = off2 + dx_tiles + (state.dy + GRID_H // DIST_TILE)
+            idxs[j+4] = off2 + dx_tiles + dy_tiles + state.frac_bucket
+        self._cache[key] = idxs
+        return idxs
 
     # -- learning --------------------------------------------------------
+
+    def q(self, st, a: int) -> float:
+        return float(np.sum(self.theta[a][self.active(st)]))
 
     def choose(self, st, rng: np.random.Generator) -> int:
         if rng.random() < self.eps:
             return int(rng.integers(self.n_actions))
-        feat = self.features(st)
-        return int(np.argmax([self.theta[a].dot(feat) for a in range(self.n_actions)]))
+        act = self.active(st)
+        vals = [float(np.sum(self.theta[a][act])) for a in range(self.n_actions)]
+        return int(np.argmax(vals))
 
     def update(self, st, a, r, st1, done: bool) -> None:
-        f0 = self.features(st)
+        act = self.active(st)
         if done:
             target = r
         else:
-            f1 = self.features(st1)
-            nxt = max(self.theta[a2].dot(f1) for a2 in range(self.n_actions))
+            s1 = self.active(st1)
+            nxt = max(float(np.sum(self.theta[a2][s1])) for a2 in range(self.n_actions))
             target = r + GAMMA * nxt
-        pred = self.theta[a].dot(f0)
-        self.theta[a] += LR * (target - pred) * f0
+        delta = target - float(np.sum(self.theta[a][act]))
+        # sparse in-place update: only the active weights change
+        self.theta[a][act] += LR * delta
 
     def decay(self) -> None:
         self.eps = max(EPS_END, self.eps * EPS_DECAY)
