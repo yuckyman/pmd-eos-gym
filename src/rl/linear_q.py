@@ -15,6 +15,7 @@ import numpy as np
 
 LR = 0.3
 GAMMA = 0.95
+Q_CLIP = 2000.0   # bound Q-values to stop max-Q overestimation divergence
 EPS_START = 0.4
 EPS_END = 0.05
 EPS_DECAY = 0.99
@@ -102,13 +103,15 @@ class TileCodedQ:
 
     def update(self, st, a, r, st1, done: bool) -> None:
         act = self.active(st)
+        qa = float(np.sum(self.theta[a][act]))
         if done:
             target = r
         else:
             s1 = self.active(st1)
             nxt = max(float(np.sum(self.theta[a2][s1])) for a2 in range(self.n_actions))
+            nxt = np.clip(nxt, -Q_CLIP, Q_CLIP)   # bound the bootstrap
             target = r + GAMMA * nxt
-        delta = target - float(np.sum(self.theta[a][act]))
+        delta = np.clip(target - qa, -Q_CLIP, Q_CLIP)
         # sparse in-place update: only the active weights change
         self.theta[a][act] += LR * delta
 
