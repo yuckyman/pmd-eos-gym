@@ -1,0 +1,105 @@
+# RL Skill Hierarchy Plan (pmd-agent)
+
+Status: ACTIVE. Living document — update it as work progresses. Log snags and
+optimizations to circle back to in section 8.
+
+---
+
+## 1. Motivation
+
+Three RL experiments (tabular Q, tile-coded linear Q, and clipped linear Q)
+**all failed to reach the stairs at greedy** (0% on both the train floor and a
+held-out floor). The hand-coded frontier explorer reaches 100% in 142–166
+steps. Each failure was technical (menu noise, per-step cost, Q overflow,
+stuck-at-greedy) and fixed — but the root issue remained: **shallow Q-learning
+cannot learn robust maze navigation from scratch with ~80 episodes / 25-minute
+budgets on this emulator.**
+
+The pragmatic conclusion: do not spend RL on problems that a good heuristic
+already solves. **Point RL at tasks with no trivial heuristic** (combat,
+looting), and use the competitive pieces as building blocks in a skill
+hierarchy.
+
+## 2. What we learned (evidence)
+
+| Config | Train reach (eps-greedy) | Greedy reach F1/F2 |
+|--------|--------------------------|--------------------|
+| Tabular Q (8 actions) | ~100% during training | 0% / 0% |
+| Linear Q, clipped (movement-only) | early ok, then stuck | 0% / 0% |
+| Frontier explorer (heuristic) | — | **100% / 100%** |
+
+Key metrics that diagnosed the failures: `modal_exits` (menu spam) and
+`failed_moves` (move spam) with the 8-action space; then "stuck events" with
+movement-only (the env's stuck-detector fired constantly at greedy).
+
+## 3. The skill hierarchy
+
+| Skill | Implementation | Why |
+|-------|----------------|-----|
+| Navigate (find stairs) | Frontier explorer; later RL warm-started by it | Frontier already wins |
+| Combat | RL (new) | No trivial rule |
+| Loot | RL (new) | No trivial rule: item value |
+| Overworld / dialogue | Macros + RL later | Strategic choices, not buttons |
+
+A **context selector** reads the location + surroundings and picks the active
+skill (dungeon vs town; enemy adjacent; item on tile; stairs revealed).
+
+## 4. Combat micro-task (first RL target)
+
+Isolate the combat skill. A savestate with an enemy adjacent; the agent
+chooses an action; reward on damage/defeat minus HP loss.
+
+- Observation: leader HP/belly, enemy HP/distance/direction, leader moves+PP,
+  map-grid neighborhood channel (enemy on tile).
+- Actions: `MOVE1..MOVE4` (use move), normal attack, move away. (?)
+- Reward: +damage dealt, +defeat bonus, −HP lost, −wasted move (PP spent, no
+  damage).
+- Success measure: RL beats random/no-op on damage-per-turn, HP preserved,
+  defeats.
+- Verification path: capture frames to the visual pane.
+
+## 5. Loot micro-task (second RL target)
+
+Isolate the loot skill. An item on/near the leader's tile; the agent decides
+pick-up vs skip.
+
+- Observation: item id (RAM `item_ptrs`), leader inventory/bag state.
+- Reward: +item value (berries/money high, sticks/stones low) learned
+  endogenously (no hand labels).
+- Success measure: value collected per floor vs random.
+
+## 6. Navigation: the frontier + warm-start booster
+
+Keep the frontier as the navigation skill. Later, if navigation becomes
+learned:
+
+- **Behavior-clone the frontier**: run it, record `(state → action)` pairs,
+  pre-train the Q/policy to match (warm start), then continue Q-learning.
+- RL then refines a competent policy instead of re-inventing one.
+
+## 7. Stress tests on the frontier skill
+
+With navigation solid, stress it:
+
+- **Multi-floor**: descend floors (frontier descends reliably), generate
+  floor_3–5 savestates, measure frontier steps each floor.
+- **Destiny Tower**: RAM-warp into dungeon 104 (dungeon id @
+  `DUNGEON_PTR+0x748`, floor @ +0x749, floors+1 @ +0x2CAF4 = 100), savestate
+  as `destiny_F{n}.state`; stress the frontier on the 99-floor hard dungeon.
+  Faithful variant: cheat-unlock → real entry → then warp deep.
+
+## 8. Snags & Optimizations log (circle back)
+
+| Item | Status | Note |
+|------|--------|------|
+| `current_active_entity` null ~10f after actions | fixed | settle frames + cache |
+| Hydra: moves in the base action space open menus | fixed | movement-only action mode |
+| Per-step Q cost (dense tile features) | fixed | sparse active-indices + cache (9x) |
+| Max-Q overestimation overflow | fixed | Q_CLIP on bootstrap + delta |
+| Stuck-at-greedy (leader freezes, dir presses no-op) | OPEN | revisit: turn-settle, unstick, or persistent eps |
+| Episodic budget too small for RL to converge | OPEN | faster sim / longer budget / warm-start |
+| Partner-swap corrupts reads | fixed | leader via active-monster table + is_team_leader |
+| `fit_placement` clipping (watch) | fixed | fit_size + env margins |
+| herdr stream 500ms ack-wait | fixed | wait_ms=10, 62–73fps |
+| Frontier gets blocked by corridor enemies | OPEN | fight-driver tried; revisit with combat skill |
+| Leader freeze `already_acted` | PARTIAL | extra settle 24f; revisit |
