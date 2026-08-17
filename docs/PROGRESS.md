@@ -40,8 +40,9 @@ macOS/M4 -- Docker (ubuntu:24.04, native arm64) --------------------------+
 | 5 | RandomAgent — sensorimotor loop proven (~250 emu-fps, 4× realtime) | ✅ |
 | 6 | RAM reader + dungeon entry (scripted the full intro route) | ✅ |
 | 7 | Reach-stairs Q-learning: **100% reach, ~13 steps avg vs random 22%** | ✅ |
-| 8 | Attack/move system (X×4 macro, moves+PP) | 🔄 in progress |
+| 8 | Attack/move system (X×4 macro, moves+PP) | ✅ |
 | 9 | Generalization: fog-of-war maze, multi-floor train/eval | 🎯 next |
+| 10 | **Combat micro-task** (env+runner, aligned & approach) | ✅ |
 
 ## 3. Verified RAM addresses (NA/US) — from pmdsky-debug
 
@@ -67,6 +68,27 @@ macOS/M4 -- Docker (ubuntu:24.04, native arm64) --------------------------+
   LEFT-heavy (stairs are left+down). Generalization to new floors is the
   open problem (next milestone).
 
+## 4b. Combat micro-task results (RL_SKILL_PLAN §4; src/rl/env_combat.py,
+    src/run_combat.py, dev/make_combat_state.py)
+
+Savestates built WITHOUT RAM teleports (teleports desync combat targeting —
+Tackle hits nothing). Combat state: exp_0300 → walk DOWN 1 provokes the
+Water/Rock enemy (id 249, hp 12) at (21,12); it chases and closes onto the
+leader's facing over ~5 leader actions; save at that aligned moment.
+
+| config | win% | dmg_dealt | leader HP lost | dmg/turn |
+|--------|------|-----------|----------------|----------|
+| random | 80% / 40%* | 11.8 / 10.4 | 2.0 / 0.4 | 0.48 / 0.25 |
+| no-op  | 0%          | 0 | 0 | 0 |
+| Tackle-spam m1 | 100% | 12 | 0 | 6.0 / 3.0 |
+| **Q (greedy)** | **100%** | **12** | **0** | **6.0 / 4.0** |
+
+(* aligned state / approach state, enemy 3 tiles away). Tabular Q (13
+actions, 576-state discretization) converges in <30 episodes; greedy beats
+random on win rate, damage/turn and HP preserved, and matches the trivial
+Tackle-spam baseline. Kill credit fix: settle-loop kill count now feeds the
+reward (was dropped — kills looked free).
+
 ## 5. Herdr workspace panes
 
 - agent 01 (main), emulation (game stream), agent-decisions (RL log),
@@ -77,10 +99,13 @@ macOS/M4 -- Docker (ubuntu:24.04, native arm64) --------------------------+
 
 ## 6. Next steps
 
-1. Generalize reach-stairs with **fog-of-war** (revealed-tile observation) across
+1. **Loot micro-task** (delegated to combat-research wE:p22 in parallel):
+   item pickup macro + value-tier RAM research; build env after it lands.
+2. Generalize reach-stairs with **fog-of-war** (revealed-tile observation) across
    multiple dungeon floors; held-out evaluation.
-2. Fold in attacks (moves+PP) once the attack agent lands.
 3. Richer reward function from game mechanics (belly/food, EXP/defeats, floor
    advance).
 4. Algorithm sweep: linear FA / tile-coding → small DQN on the (32,56) map grid
    ("learn the weights", minimal labeling).
+5. Combat context selector: fight when enemy adjacent / nav when not (the
+   frontier block/unblock loop in run_maze already hints at the handoff).

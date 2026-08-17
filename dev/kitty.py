@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import select
 import sys
 import time
@@ -122,3 +123,62 @@ def show_cursor() -> None:
 
 def home() -> None:
     _write("\x1b[H")
+
+
+def term_pixel_size(timeout: float = 1.0) -> tuple[int, int] | None:
+    """Query the terminal for its text-area pixel size (XTerm CSI 14t), with
+    cell-size fallback (CSI 16t): returns (width_px, height_px) or None.
+
+    The terminal replies ``<ESC>[4;<h>;<w>t`` (text-area pixels) and/or
+    ``<ESC>[6;<h>;<w>t`` (cell size). When only the cell size is reported we
+    multiply it by ``os.get_terminal_size()``. Returns None when the query
+    fails or times out (callers fall back to an estimate).
+
+    Like :func:`supports_kitty`, the pty must be in raw mode while probing;
+    the replies carry no newline so canonical mode would swallow them.
+    """
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    try:
+        old = termios.tcgetattr(fd)
+    except (termios.error, OSError, ValueError):
+        return None
+    tty.setraw(fd)
+    try:
+        _write(f"{_ESC}[14t{_ESC}[16t")
+        buf = b""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            ready, _, _ = select.select([fd], [], [], 0.05)
+            if ready:
+                try:
+                    data = os.read(fd, 4096)
+                except (OSError, ValueError):
+                    break
+                if not data:
+                    break
+                buf += data
+                if b"\x1b[4;" in buf and b"\x1b[6;" in buf:
+                    break  # both replies arrived
+        m14 = re.search(rb"\x1b\[4;(\d+);(\d+)t", buf)
+        if m14:
+            h, w = int(m14.group(1)), int(m14.group(2))
+            if w > 0 and h > 0:
+                return w, h
+        m16 = re.search(rb"\x1b\[6;(\d+);(\d+)t", buf)
+        if m16:
+            ch, cw = int(m16.group(1)), int(m16.group(2))
+            if cw > 0 and ch > 0:
+                try:
+                    cols, rows = os.get_terminal_size()
+                except (OSError, ValueError):
+                    cols, rows = 80, 24
+                return cols * cw, rows * ch
+        return None
+    finally:
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        except (termios.error, OSError, ValueError):
+            pass

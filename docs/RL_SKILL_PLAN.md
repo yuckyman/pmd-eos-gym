@@ -103,3 +103,10 @@ With navigation solid, stress it:
 | herdr stream 500ms ack-wait | fixed | wait_ms=10, 62–73fps |
 | Frontier gets blocked by corridor enemies | OPEN | fight-driver tried; revisit with combat skill |
 | Leader freeze `already_acted` | PARTIAL | extra settle 24f; revisit |
+| **map_grid ch6/ch7 aliasing (enemies=allies=set)** | **FIXED** | combat-research found it; two separate sets in game_state.py |
+| **RAM-teleported entities desync combat targeting** | fixed (avoid) | tackling after a teleport hits nothing; enemy must reach position naturally (chase) |
+| **floor_1 Shinx flees instead of fighting** | n/a | hopeless for combat RL; exp_0300 Water/Rock id 249 is the fighter |
+| **Combat micro-task (aligned)** | DONE | Q greedy 100% win / 12 dmg / 0 HP lost vs random 80%/0.48dpt, noop 0% |
+| **Combat micro-task (approach, dist 3)** | DONE | enemy chases onto your facing; Tackle-spam still wins (path is kind) — retest with off-column enemy later |
+| render.py missing `import sys` | fixed | NameError in Renderer __init__ |
+| Combat reward: kill credit during move-settle | fixed | settle-loop kill count now feeds the reward (was dropped, made kills look free) |

@@ -85,6 +85,7 @@ class DungeonState:
     max_belly: int | None = None
     famished: bool | None = None
     hp: int | None = None
+    max_hp: int | None = None  # monster.hp max @ info+0x12
     valid: bool = False
     # leader's moves: ids (pmdsky-debug move_id enum), current PP, usable flag
     # (f_exists and pp>0). Length 4; unknown slots are 0/False.
@@ -216,7 +217,8 @@ class GameStateReader:
             if t := _entity_tile(self._m, p):
                 traps.add(t)
         # active monsters (20) -> enemies vs allies (monster.info.is_not_team_member)
-        enemies = allies = set()
+        enemies: set = set()
+        allies: set = set()
         for i in range(20):
             p = self._m.ptr(et + 0x50 + i * 4)  # active_monster_ptrs[20]
             if not p:
@@ -293,6 +295,7 @@ class GameStateReader:
                 f = self._m.u8(info + 0x150)
                 s.famished = bool(f)
                 s.hp = self._m.s16(info + 0x10)
+                s.max_hp = self._m.s16(info + 0x12)
             # moves + PP (id, current PP, usable) from monster.moves[4]
             if ml := self.leader_moves():
                 s.move_ids = tuple(m[0] for m in ml)
@@ -336,6 +339,7 @@ class GameStateReader:
             s.max_belly = self._last.max_belly
             s.famished = self._last.famished
             s.hp = self._last.hp
+            s.max_hp = self._last.max_hp
             s.move_ids = self._last.move_ids
             s.move_pps = self._last.move_pps
             s.move_usable = self._last.move_usable

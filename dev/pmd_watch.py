@@ -26,12 +26,38 @@ Perf notes (measured on this machine, pane wE:p21):
     new frame is transmitted -> no flicker). Client encode: ~150fps at 4x,
     ~72fps at 6x fullscreen scale.
 
-Usage (host):
-  python3 dev/pmd_watch.py --pane wE:p21 --state tests/scr/exp_0300.state --explore 30
-  python3 dev/pmd_watch.py --pane wE:p21 --state exp_0300 --script "l l l l l d d"
-  python3 dev/pmd_watch.py --engine blocks --state exp_0300 --explore 30
-  python3 dev/pmd_watch.py --pane wE:p21 --fullscreen --state exp_0300 --explore 20
-  python3 dev/pmd_watch.py --follow tests/rl/maze_run.log        # monitor an RL run
+Engines (--engine; default: auto):
+  auto     detect the environment: herdr pane -> kitty-graphics terminal ->
+           spawn a new render window (see "Auto-detection" below)
+  herdr    stream frames into a herdr pane via pane.graphics.stream
+  ghostty  raw kitty-graphics escape stream (ghostty/kitty/wezterm/...)
+  blocks   half-block truecolor ANSI fallback (works in any terminal)
+  none     no rendering (text/log only)
+
+Auto-detection (running with no --engine flag):
+  1. inside a herdr pane (herdr exports HERDR_ENV / HERDR_PANE_ID) with a
+     live, graphics-capable server -> herdr, streaming into the pane you are
+     running in (override with --pane);
+  2. otherwise a terminal that speaks the kitty graphics protocol
+     (TERM_PROGRAM=ghostty|kitty|wezterm fast-path, or an active a=q probe)
+     -> ghostty, drawn in place;
+  3. otherwise the terminal cannot render the emulator -> a NEW window is
+     opened (macOS: Ghostty via `open -na`; Linux: the first kitty-graphics
+     terminal on PATH) and the same command re-execs inside it. The child is
+     marked PMD_WATCH_FS_CHILD=1 so it renders in place and never respawns,
+     and re-detects inside ITS terminal. If no render-capable terminal
+     exists (e.g. a headless Pi over SSH) pmd_watch falls back to the blocks
+     engine in place.
+
+Fullscreen:
+  --fullscreen re-execs the same command inside a NEW, maximized Ghostty
+  window (opened via `open -na Ghostty.app --args --maximize -e ...`), with
+  the emulated screen scaled to fill the window as much as possible (aspect
+  preserved). The window is sized from the terminal's reported pixel size
+  (XTerm CSI 14t/16t) with a cols*8/rows*16 fallback. --screen top|bottom
+  crops to one DS screen (default: both, stacked). The spawned child is
+  marked with PMD_WATCH_FS_CHILD=1 so it renders in place instead of
+  spawning again; the caller's terminal is left untouched.
 """
 
 from __future__ import annotations
@@ -41,6 +67,8 @@ import io
 import os
 import random
 import re
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -68,6 +96,92 @@ DLG = ("A", "A", "A", "A", "UP", "UP", "DOWN", "B")      # dialogue: A-heavy + c
 CTL = ("RIGHT", "RIGHT", "RIGHT", "RIGHT", "UP", "DOWN", "LEFT", "A", "A", "B")  # walk
 
 HERRD_WAIT_MS = 10  # catch error lines without blocking; 500ms stalled frames to ~2fps
+
+# ---------------------------------------------------------------------------
+# Terminal-environment detection (--engine auto)
+#
+# Strategy mirrors chafa/viu/notcurses: env vars first (cheap, no side
+# effects), an active a=q probe second, graceful degradation last. herdr
+# exports HERDR_ENV + HERDR_PANE_ID into every pane it hosts, which is the
+# authoritative "we are inside herdr" signal; TERM_PROGRAM identifies the
+# emulator; the kitty graphics a=q query (kitty.supports_kitty) proves
+# protocol support for anything else.
+# ---------------------------------------------------------------------------
+
+# Fast-path: emulators we trust to speak the kitty graphics protocol without
+# probing. Everything else gets the active a=q query (authoritative; ~10ms
+# when supported, 0.6s timeout when not) so unknown-but-capable terminals
+# (konsole, warp, iTerm2, Terminal.app, foot, ...) still get raw escapes.
+KITTY_TERMINALS = {"ghostty", "kitty", "wezterm"}
+
+# Linux terminals that can render the emulator, most preferred first. The
+# spawned child re-detects inside whichever one we open and falls back to the
+# blocks engine if the terminal turns out not to support graphics, so picking
+# any of these is always a win.
+LINUX_RENDER_TERMINALS = [
+    ("ghostty",   ["ghostty", "+new-window", "--title={title}",
+                   "--working-directory={cwd}", "-e", "bash", "-lc", "{cmd}"]),
+    ("kitty",     ["kitty", "-T", "{title}", "bash", "-lc", "{cmd}"]),
+    ("wezterm",   ["wezterm", "start", "--", "bash", "-lc", "{cmd}"]),
+    ("konsole",   ["konsole", "-e", "bash", "-lc", "{cmd}"]),
+    ("foot",      ["foot", "bash", "-lc", "{cmd}"]),
+    ("alacritty", ["alacritty", "-e", "bash", "-lc", "{cmd}"]),
+]
+
+
+def _in_herdr_pane() -> bool:
+    """True when this process runs inside a herdr pane (herdr exports these
+    env vars into every pane it hosts)."""
+    return os.environ.get("HERDR_ENV") == "1" or bool(os.environ.get("HERDR_PANE_ID"))
+
+
+def _herdr_usable(timeout: float = 1.5) -> bool:
+    """True when the herdr server answers over its socket AND can serve the
+    pane we are sitting in. pane.graphics.info needs a graphics-enabled client
+    (the same call the herdr engine relies on), so this doubles as a
+    capability check, not just a liveness probe."""
+    try:
+        from herdr_graphics import HerdrGraphics
+        pane = os.environ.get("HERDR_PANE_ID")
+        if not pane:
+            return False
+        HerdrGraphics(timeout=timeout).info(pane)
+        return True
+    except Exception:
+        return False
+
+
+def _term_program() -> str:
+    return os.environ.get("TERM_PROGRAM", "").lower()
+
+
+def _kitty_probe(timeout: float = 0.6) -> bool:
+    """Ask the terminal (a=q) whether it speaks the kitty graphics protocol.
+    Meaningless without a pty on stdin (returns False)."""
+    try:
+        from kitty import supports_kitty
+        return supports_kitty(timeout=timeout)
+    except Exception:
+        return False
+
+
+def detect_engine() -> tuple[str, str | None, str]:
+    """Pick the renderer for the current terminal environment (--engine auto).
+
+    Returns (engine, pane_id, reason):
+      ("herdr",  <HERDR_PANE_ID>, ...)  inside herdr, server usable
+      ("ghostty", None, ...)            kitty-graphics terminal: draw in place
+      ("launch", None, ...)             terminal cannot render: open a new
+                                         window (see _spawn_render_window)
+    """
+    if _in_herdr_pane() and _herdr_usable():
+        return "herdr", os.environ.get("HERDR_PANE_ID"), \
+            "herdr pane (HERDR_ENV + live socket)"
+    if _term_program() in KITTY_TERMINALS:
+        return "ghostty", None, f"TERM_PROGRAM={os.environ.get('TERM_PROGRAM')}"
+    if _kitty_probe():
+        return "ghostty", None, "kitty graphics a=q probe"
+    return "launch", None, "no kitty-graphics terminal detected"
 
 
 # ---------------------------------------------------------------------------
@@ -151,14 +265,20 @@ class Renderer:
                  margin_cols: int | None = None, halign: str = "right",
                  fullscreen: bool = False, fmt: str = "rgb",
                  resize: str = "nearest", clear_pane: bool = True,
-                 stream: bool = True):
+                 stream: bool = True, screen: str = "both"):
         """stream=False: passive mode (--follow / --view-only) — draw the text
         panel or clear the screen but do NOT open a pane.graphics.stream, so
         pmd_watch can sit in the SAME pane as an RL run's own frame renderer
-        without a stream_conflict."""
+        without a stream_conflict.
+
+        screen: which DS screen(s) to render — "both" (stacked, default),
+        "top", or "bottom" (crop the emulator framebuffer before rendering).
+        In ghostty fullscreen mode the fill target is the terminal's real
+        pixel size (queried once; falls back to cols*8 x rows*16)."""
         self.engine = engine
         self._halign = halign
         self._fullscreen = fullscreen
+        self._screen = screen
         self._fmt = fmt
         self._resize = Image.LANCZOS if resize == "lanczos" else Image.NEAREST
         self._pane_id = pane
@@ -171,6 +291,8 @@ class Renderer:
         self._margin_cols = 0
         self._margin_right = 0
         self._gid = 0  # kitty image id counter (draw-then-delete = no flicker)
+        # ghostty fullscreen: terminal pixel size (None -> cols*8 x rows*16 est.)
+        self._term_px: tuple[int, int] | None = None
         # fps accounting
         self._nframes = 0
         self._total_frames = 0
@@ -179,10 +301,15 @@ class Renderer:
         self.fps_now = 0.0
 
         if engine == "ghostty":
-            from kitty import clear_all, hide_cursor
+            from kitty import clear_all, hide_cursor, term_pixel_size
             hide_cursor()
             clear_all()
             self._wipe_stdout()
+            if fullscreen:
+                try:
+                    self._term_px = term_pixel_size()
+                except Exception:
+                    self._term_px = None
             if margin_cols is None:
                 try:
                     width = os.get_terminal_size().columns
@@ -193,6 +320,9 @@ class Renderer:
             self._margin_right = 0
         if engine == "herdr":
             from herdr_graphics import HerdrGraphics
+            if not pane:
+                raise ValueError("--pane is required for the herdr engine "
+                                 "(or let --engine auto fill it in)")
             self._g = HerdrGraphics()
             try:
                 info = self._g.info(pane)
@@ -210,7 +340,8 @@ class Renderer:
                 # to the pane size)
                 self._margin_right = max(int(self._rect.get("width", 40) * 0.10), 2)
             except Exception as e:
-                print(f"[pmd_watch] herdr stream failed ({e}); disabling rendering", file=sys.stderr)
+                print(f"[pmd_watch] herdr stream failed ({e}); disabling rendering "
+                      f"(try --engine auto or --engine ghostty/blocks)", file=sys.stderr)
                 self._g = None
 
     # -- launch ---------------------------------------------------------
@@ -262,6 +393,10 @@ class Renderer:
     def frame(self, pil: Image.Image | None) -> None:
         if pil is None or self.engine == "none":
             return
+        if self._screen in ("top", "bottom"):
+            w, h = pil.size
+            pil = (pil.crop((0, 0, w, h // 2)) if self._screen == "top"
+                   else pil.crop((0, h // 2, w, h)))
         if self.engine == "ghostty":
             self._ghostty(pil)
         elif self.engine == "blocks":
@@ -278,8 +413,13 @@ class Renderer:
             cols, rows = 80, 24
         out = sys.stdout.buffer
         if self._fullscreen:
-            max_w, max_h = cols * 8, rows * 16 - 1
-            scale = min(max_w / pil.width, max_h / pil.height, 8.0)
+            # fill the window as much as possible: prefer the terminal's real
+            # pixel size (queried once); fall back to a cols*8 x rows*16 est.
+            if self._term_px:
+                max_w, max_h = self._term_px
+            else:
+                max_w, max_h = cols * 8, rows * 16 - 1
+            scale = min(max_w / pil.width, max_h / pil.height)
             out.write(b"\x1b[H")
         else:
             avail = max(cols - self._margin_cols, 1)
@@ -335,7 +475,10 @@ class Renderer:
     def _blocks(self, pil):
         a = np.asarray(pil.convert("RGB")).astype(np.uint8)
         h, w = a.shape[:2]
-        cols, rows = os.get_terminal_size().columns, os.get_terminal_size().lines
+        try:
+            cols, rows = os.get_terminal_size().columns, os.get_terminal_size().lines
+        except OSError:
+            cols, rows = 80, 24
         cw, ch = max(min(cols - 1, w), 16), max(min((rows - 2) * 2, h), 8)
         sy, sx = h / ch, w / cw
         out = []
@@ -445,11 +588,107 @@ def _sigterm(signum, frame):
     _STOP = True
 
 
+def _open_terminal(cmd: str, title: str, cwd: str,
+                   maximize: bool) -> tuple[str, list[str]] | None:
+    """Return (label, argv) that opens a terminal window running `cmd`, or
+    None when no suitable terminal emulator is installed.
+
+    macOS: `open -na <app> --args ...` (launching the ghostty CLI from a
+    terminal is actions-only on macOS; open -na is the supported path).
+    Linux: the first kitty-graphics terminal found on PATH (the child
+    re-detects inside it and drops to blocks if it cannot render)."""
+    if sys.platform == "darwin":
+        if os.path.isdir("/Applications/Ghostty.app"):
+            argv = ["open", "-na", "Ghostty.app", "--args"]
+            if maximize:
+                argv.append("--maximize")
+            argv += [f"--title={title}", f"--working-directory={cwd}",
+                     "-e", "bash", "-lc", cmd]
+            return "Ghostty", argv
+        if os.path.isdir("/Applications/kitty.app"):
+            return "kitty", ["open", "-na", "kitty.app", "--args",
+                              f"--title={title}", "bash", "-lc", cmd]
+        if os.path.isdir("/Applications/Terminal.app"):
+            # Apple Terminal: do script runs the string in a shell; the child
+            # re-detects inside it regardless.
+            esc = cmd.replace("\\", "\\\\").replace('"', '\\"')
+            return "Terminal.app", ["osascript", "-e",
+                                    f'tell application "Terminal" to do script "{esc}"']
+        return None
+    for name, tmpl in LINUX_RENDER_TERMINALS:
+        if shutil.which(name):
+            argv = [t.format(title=title, cwd=cwd, cmd=cmd) for t in tmpl]
+            if maximize and name == "kitty":
+                argv.insert(1, "--start-as=maximized")
+            return name, argv
+    return None
+
+
+def _spawn_render_window(args, maximize: bool) -> bool:
+    """Re-exec the current command in a NEW terminal window that can render the
+    emulator frames (the current terminal cannot).
+
+    macOS: Ghostty via `open -na Ghostty.app --args ... -e bash -lc <cmd>`
+    (the ghostty CLI is actions-only on macOS, so `open -na` is the supported
+    launcher; --maximize only when asked). Linux: the first kitty-graphics
+    terminal on PATH (ghostty +new-window / kitty / wezterm / konsole / foot /
+    alacritty). The spawned child runs the same pmd_watch command with
+    PMD_WATCH_FS_CHILD=1 so it renders in place and never respawns. --engine
+    is dropped when it was auto so the child re-detects inside ITS terminal
+    (which may differ from ours); explicit engines are kept. This caller's
+    terminal is left untouched (no screen clear, no renderer).
+
+    Returns True when a window was launched (caller should exit)."""
+    if os.environ.get("PMD_WATCH_FS_CHILD") == "1":
+        return False  # we ARE the spawned child: render in place
+    if args.follow or args.view_only:
+        return False  # text-only / external streamer: nothing to show here
+    root = str(HERE.parent)
+    argv = []
+    it = iter(sys.argv[1:])
+    for a in it:
+        if a == "--engine":
+            try:
+                nxt = next(it)
+            except StopIteration:
+                break
+            if nxt != "auto":
+                argv += ["--engine", nxt]  # explicit choice survives
+            continue
+        argv.append(a)
+    inner = shlex.join([sys.executable, str(HERE / "pmd_watch.py")] + argv)
+    cmd = f"cd {shlex.quote(root)} && PMD_WATCH_FS_CHILD=1 {inner}"
+    opener = _open_terminal(cmd, "pmd-watch", root, maximize)
+    if opener is None:
+        print("[pmd_watch] no render-capable terminal to launch; "
+              "falling back to in-place blocks rendering", file=sys.stderr)
+        return False
+    label, launch_argv = opener
+    print(f"[pmd_watch] launching {label} window: {shlex.join(launch_argv)}",
+          flush=True)
+    try:
+        subprocess.Popen(launch_argv)
+    except OSError as e:
+        print(f"[pmd_watch] failed to launch {label}: {e}", file=sys.stderr)
+        return False
+    return True
+
+
 def main() -> int:
     signal.signal(signal.SIGTERM, _sigterm)
     ap = argparse.ArgumentParser()
-    ap.add_argument("--engine", choices=["herdr", "blocks", "ghostty", "none"], default="herdr")
-    ap.add_argument("--pane", default=None)
+    ap.add_argument("--engine", choices=["auto", "herdr", "blocks", "ghostty", "none"],
+                    default="auto",
+                    help="renderer: auto = detect from the terminal environment "
+                         "(default), herdr = herdr pane stream, ghostty = raw "
+                         "kitty-graphics escapes, blocks = half-block ANSI "
+                         "fallback, none = text only")
+    ap.add_argument("--detect", action="store_true",
+                    help="resolve the engine for this terminal, print the "
+                         "result, and exit (no emulator, no rendering)")
+    ap.add_argument("--pane", default=None,
+                    help="herdr pane id to stream into (auto-detection uses the "
+                         "pane you are running in)")
     ap.add_argument("--state", default="exp_0300.state", help="savestate in tests/scr/ (or a path)")
     ap.add_argument("--explore", type=int, default=0, metavar="N", help="press a button every N frames")
     ap.add_argument("--script", default=None, help="deterministic sequence, space-separated (u/d/l/r/a/b/x/y)")
@@ -461,8 +700,16 @@ def main() -> int:
                     help="reserve this many left columns for the text-log panel "
                          "(default: ~45% of the pane width); image right-aligned beside it")
     ap.add_argument("--fullscreen", action="store_true",
-                    help="maximize the image to fill the pane/terminal, show ONLY the "
-                         "emulated screen at max fps (no text panel); clears the screen first")
+                    help="open a NEW maximized Ghostty window (via `open -na "
+                         "Ghostty.app --args --maximize`) and re-exec the same "
+                         "command in it, with the emulated screen scaled to fill "
+                         "the window (aspect preserved). Also triggered when "
+                         "--engine auto finds a terminal that cannot render. "
+                         "Combine with --screen top|bottom to crop to one screen.")
+    ap.add_argument("--screen", choices=["both", "top", "bottom"], default="both",
+                    help="which DS screen(s) to render: both = both stacked "
+                         "(default), bottom = only the bottom screen (fills more "
+                         "of the window), top = only the top screen")
     ap.add_argument("--view-only", action="store_true",
                     help="fullscreen display only: clear the terminal and do NOT open a "
                          "stream (an external RL agent streams into the pane instead)")
@@ -479,8 +726,40 @@ def main() -> int:
                          "Honors the one-at-a-time rule (never drives an emulator).")
     args = ap.parse_args()
 
+    if args.detect:
+        if args.engine != "auto":
+            print(f"[pmd_watch] engine={args.engine} (explicit) pane={args.pane or '-'}")
+        else:
+            engine, pane, why = detect_engine()
+            print(f"[pmd_watch] auto engine={engine} pane={pane or '-'} ({why})")
+        return 0
+
+    # --engine auto: resolve the renderer from the terminal environment. A
+    # terminal that cannot render gets a NEW window with the same command
+    # re-exec'd inside it (the child re-detects; PMD_WATCH_FS_CHILD stops
+    # recursion) — or the blocks fallback when nothing launchable exists.
+    detect_note = ""
+    if args.engine == "auto":
+        args.engine, auto_pane, detect_note = detect_engine()
+        if args.engine == "launch":
+            if args.follow:
+                args.engine = "blocks"  # text-only: blocks draws the panel fine
+            elif _spawn_render_window(args, maximize=args.fullscreen):
+                return 0
+            else:
+                args.engine = "blocks"  # nothing launchable: render in place
+        elif args.pane is None:
+            args.pane = auto_pane       # herdr pane id from the environment
+    elif args.engine == "herdr" and args.pane is None:
+        args.pane = os.environ.get("HERDR_PANE_ID")  # explicit herdr inside herdr
+
     if args.fullscreen:
         args.fps = 0.0  # render every iteration (max fps)
+        if args.engine == "ghostty":
+            # spawn a maximized render window; the child renders fullscreen in
+            # place. explicit herdr/blocks/none fullscreen: old in-pane behaviour.
+            if _spawn_render_window(args, maximize=True):
+                return 0
 
     if not args.follow:
         state = Path(args.state) if os.sep in args.state else BASE / args.state
@@ -496,7 +775,8 @@ def main() -> int:
     renderer = Renderer(args.engine, args.pane, margin_cols=args.columns,
                         fullscreen=args.fullscreen, fmt=args.format, resize=args.resize,
                         clear_pane=not args.no_clear,
-                        stream=not (args.follow or args.view_only))
+                        stream=not (args.follow or args.view_only),
+                        screen=args.screen)
     renderer.clear()  # screen wipe the moment we launch
     panel_lines: list[str] = []
 
@@ -530,7 +810,9 @@ def main() -> int:
             renderer.close()
         return 0
 
-    print(f"[pmd_watch] engine={args.engine} state={state} "
+    why = f" ({detect_note})" if detect_note else ""
+    pane = f" pane={args.pane}" if (args.engine == "herdr" and args.pane) else ""
+    print(f"[pmd_watch] engine={args.engine}{why}{pane} state={state} "
           f"fps={args.fps}{' fullscreen' if args.fullscreen else ''}"
           f"{' view-only' if args.view_only else ''}"
           f"{' explore' if args.explore else ''}"
