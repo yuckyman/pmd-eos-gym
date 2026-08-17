@@ -36,6 +36,18 @@ ROM = "roms/pmdsky.us.nds"
 STATE = "tests/scr/combat_ready.state"
 LOG_PATH = "tests/rl/combat_run.log"
 Q_PATH = "tests/rl/combat_q.npy"
+CSV_PATH = "tests/rl/combat_train.csv"
+
+# prefer the container/Pi core when present (docker-compose mounts), else macOS
+_CORES = (Path("/opt/cores/melondsds_libretro.so"),
+          Path("dev/core-macos/melondsds_libretro.dylib"))
+_ROMs = (Path("/app/roms/pmdsky.us.nds"), Path("roms/pmdsky.us.nds"))
+for _p in _CORES:
+    if _p.exists():
+        CORE = str(_p); break
+for _p in _ROMs:
+    if _p.exists():
+        ROM = str(_p); break
 
 N_ACTIONS = len(ACTIONS)
 
@@ -105,7 +117,7 @@ class TabularQ:
         self.eps = max(EPS_END, self.eps * EPS_DECAY)
 
 
-def run_episode(env, agent, mode: str, rng, renderer=None) -> dict:
+def run_episode(env, agent, mode: str, rng, renderer=None, greedy: bool = False) -> dict:
     obs = env.reset()
     s = state_index(obs)
     total = 0.0
@@ -113,7 +125,10 @@ def run_episode(env, agent, mode: str, rng, renderer=None) -> dict:
     last_rend = 0.0
     for _ in range(MAX_STEPS):
         if mode == "q":
-            a = agent.choose(s, rng)
+            if greedy:
+                a = choose_greedy(agent, s)
+            else:
+                a = agent.choose(s, rng)
         elif mode == "random":
             a = int(rng.integers(N_ACTIONS))
         elif mode == "noop":
@@ -142,8 +157,13 @@ def run_episode(env, agent, mode: str, rng, renderer=None) -> dict:
     }
 
 
-def averaged(env, agent, mode: str, n: int, rng, renderer=None) -> dict:
-    res = [run_episode(env, agent, mode, rng, renderer) for _ in range(n)]
+def choose_greedy(agent, s: int) -> int:
+    return int(np.argmax(agent.q[s]))
+
+
+def averaged(env, agent, mode: str, n: int, rng, renderer=None,
+             greedy: bool = False) -> dict:
+    res = [run_episode(env, agent, mode, rng, renderer, greedy) for _ in range(n)]
     return {k: float(np.mean([r[k] for r in res])) for k in
             ("steps", "kills", "damage_dealt", "damage_taken", "wasted",
              "total", "win")}
@@ -152,12 +172,19 @@ def averaged(env, agent, mode: str, n: int, rng, renderer=None) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--episodes", type=int, default=120)
-    ap.add_argument("--render", action="store_true")
-    ap.add_argument("--pane", default="wE:p21")
+    ap.add_argument("--budget-min", type=float, default=0.0,
+                    help="wall-clock training budget in minutes (0 = episode-count only)")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--checkpoint", default=Q_PATH,
+                    help="where to save/load the Q table (~.npz for meta)")
+    ap.add_argument("--resume", action="store_true",
+                    help="load an existing checkpoint Q before training")
     ap.add_argument("--state", default=STATE,
                     help="savestate: combat_ready.state (aligned) or "
                          "combat_approach.state (enemy dist 3)")
     ap.add_argument("--tag", default=None, help="log tag")
+    ap.add_argument("--render", action="store_true")
+    ap.add_argument("--pane", default="wE:p21")
     args = ap.parse_args()
 
     from rl.lock import acquire as _acq, release as _rel  # noqa: E402
@@ -177,8 +204,9 @@ def main() -> int:
 
     log(f"\n===== combat micro-task run {time.strftime('%Y-%m-%d %H:%M:%S')} "
         f"tag={args.tag or Path(args.state).name} =====")
-    log(f"state: {args.state}  episodes: {args.episodes}")
-    rng = np.random.default_rng(0)
+    log(f"state: {args.state}  episodes: {args.episodes}  "
+        f"budget: {args.budget_min or 'unbounded'}min  seed: {args.seed}")
+    rng = np.random.default_rng(args.seed)
     env = CombatEnv(state_path=args.state, rom_path=ROM, core_path=CORE,
                     max_steps=MAX_STEPS)
 
@@ -195,25 +223,50 @@ def main() -> int:
     # -------- training --------
     log(f"\n-- training tabular Q ({args.episodes} eps) --")
     agent = TabularQ()
+    started_ep = 1
+    csv_new = not Path(CSV_PATH).exists()
+    csv_fh = open(CSV_PATH, "a", buffering=1)
+    if csv_new:
+        csv_fh.write("ep,reward,win,dmg,taken,wasted,steps,eps\n")
+    if args.resume and Path(args.checkpoint).exists():
+        try:
+            d = np.load(args.checkpoint, allow_pickle=True)[()]
+            agent.q = d["q"]
+            started_ep = int(d.get("ep", 1))
+            log(f"resumed Q from {args.checkpoint} (ep {started_ep})")
+        except Exception:
+            agent.q = np.load(args.checkpoint)
+            log(f"resumed Q (plain npy) from {args.checkpoint}")
+    budget_deadline = time.time() + (args.budget_min or 0) * 60
     t0 = time.time()
-    for ep in range(1, args.episodes + 1):
-        run_episode(env, agent, "q", rng, renderer)
+    ep = started_ep
+    while ep < started_ep + args.episodes:
+        r = run_episode(env, agent, "q", rng, renderer)
         agent.decay()
+        csv_fh.write(f"{ep},{r['total']:.1f},{r['win']},{r['damage_dealt']:.1f},"
+                     f"{r['damage_taken']:.1f},{r['wasted']:.1f},{r['steps']},{agent.eps:.3f}\n")
         if ep % 10 == 0 or ep == 1:
-            ev = averaged(env, agent, "q", 3, rng, renderer)
+            ev = averaged(env, agent, "q", 3, rng, renderer, greedy=True)
             log(f"  ep {ep:3d} eps={agent.eps:.2f} reward={ev['total']:+.1f} "
-                f"win={ev['win']:.2f} dmg={ev['damage_dealt']:.1f} "
+                f"gwin={ev['win']:.2f} dmg={ev['damage_dealt']:.1f} "
                 f"taken={ev['damage_taken']:.1f} t={time.time()-t0:.0f}s")
+        if (args.budget_min and ep % 50 == 0) or ep % 200 == 0:
+            np.save(args.checkpoint, {"q": agent.q, "ep": ep + 1})
+            log(f"  checkpoint -> {args.checkpoint} (ep {ep})")
+        if args.budget_min and time.time() > budget_deadline:
+            log(f"  budget ({args.budget_min}min) hit at ep {ep}")
+            break
+        ep += 1
     env.close()
-    np.save(Q_PATH, agent.q)
-    log(f"Q saved -> {Q_PATH}")
+    np.save(args.checkpoint, {"q": agent.q, "ep": ep + 1})
+    csv_fh.close()
+    log(f"Q saved -> {args.checkpoint}  episodes csv -> {CSV_PATH}")
 
     # -------- greedy eval
     log("\n-- evaluate (greedy) --")
-    agent.eps = 0.0
     env = CombatEnv(state_path=args.state, rom_path=ROM, core_path=CORE,
                     max_steps=MAX_STEPS)
-    ev = averaged(env, agent, "q", 10, rng, renderer)
+    ev = averaged(env, agent, "q", 10, rng, renderer, greedy=True)
     log(f"[greedy q] win_rate={ev['win']:.2f} reward={ev['total']:+.1f} "
         f"dmg={ev['damage_dealt']:.1f} taken={ev['damage_taken']:.1f} "
         f"wasted={ev['wasted']:.1f} steps={ev['steps']:.0f} "

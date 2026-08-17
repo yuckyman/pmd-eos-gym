@@ -5,11 +5,6 @@ Merges watch_herdr.py, observe_env.py, watch_live.py (+) into one CLI for
 simulating exploration and watching decisions live. Streams the emulation,
 drives input (autonomous or scripted), and logs RAM game state + decisions.
 
-Engines:
-  herdr    stream frames into a herdr pane via pane.graphics.stream (default)
-  blocks   half-block truecolor ANSI fallback (no herdr needed)
-  ghostty  raw kitty-graphics escape stream (plain terminal)
-
 Input modes:
   --explore N    stochastic explorer: presses a button every N frames, A-heavy in
                  dialogue, RIGHT-biased walking in control (escapes Yes/No loops)
@@ -48,6 +43,16 @@ Auto-detection (running with no --engine flag):
      and re-detects inside ITS terminal. If no render-capable terminal
      exists (e.g. a headless Pi over SSH) pmd_watch falls back to the blocks
      engine in place.
+
+Usage (host):
+  python3 dev/pmd_watch.py --pane wE:p21 --state tests/scr/exp_0300.state --explore 30
+  python3 dev/pmd_watch.py --pane wE:p21 --state exp_0300 --script "l l l l l d d"
+  python3 dev/pmd_watch.py --engine blocks --state exp_0300 --explore 30
+  python3 dev/pmd_watch.py --fullscreen --state exp_0300 --explore 20   # NEW maximized Ghostty window
+  python3 dev/pmd_watch.py --fullscreen --screen bottom --state exp_0300 --explore 20  # bottom screen only
+  python3 dev/pmd_watch.py --follow tests/rl/maze_run.log        # monitor an RL run
+  python3 dev/pmd_watch.py --detect                             # print the resolved engine, then exit
+  # (no --engine needed anywhere above: auto-detection picks the renderer)
 
 Fullscreen:
   --fullscreen re-execs the same command inside a NEW, maximized Ghostty
@@ -624,7 +629,7 @@ def _open_terminal(cmd: str, title: str, cwd: str,
     return None
 
 
-def _spawn_render_window(args, maximize: bool) -> bool:
+def _spawn_render_window(args, maximize: bool, reason: str = "") -> bool | None:
     """Re-exec the current command in a NEW terminal window that can render the
     emulator frames (the current terminal cannot).
 
@@ -638,11 +643,28 @@ def _spawn_render_window(args, maximize: bool) -> bool:
     (which may differ from ours); explicit engines are kept. This caller's
     terminal is left untouched (no screen clear, no renderer).
 
-    Returns True when a window was launched (caller should exit)."""
+    Returns True when a window was launched (caller should exit); False when
+    nothing was launched and the caller should render in place (no launcher
+    found, or follow/view-only); None when the caller should abort — the
+    emulator lock is held, so a window would open and instantly die with
+    "another emulator process is running" (ghostty renders that as a scary
+    "failed to launch" toast; better to say it in the caller's own terminal).
+    """
     if os.environ.get("PMD_WATCH_FS_CHILD") == "1":
         return False  # we ARE the spawned child: render in place
     if args.follow or args.view_only:
         return False  # text-only / external streamer: nothing to show here
+    # The one-at-a-time emulator lock: refuse to open a window that would
+    # exit immediately on the busy lock.
+    try:
+        from rl.lock import LockHeld, agent_lock
+        with agent_lock():
+            pass  # acquire + release: is the emulator free right now?
+    except LockHeld as e:
+        print(f"[pmd_watch] {e}", file=sys.stderr)
+        print("[pmd_watch] not opening a render window while the emulator is "
+              "busy — tail the run with `pmd_watch --follow` instead", file=sys.stderr)
+        return None
     root = str(HERE.parent)
     argv = []
     it = iter(sys.argv[1:])
@@ -664,8 +686,9 @@ def _spawn_render_window(args, maximize: bool) -> bool:
               "falling back to in-place blocks rendering", file=sys.stderr)
         return False
     label, launch_argv = opener
-    print(f"[pmd_watch] launching {label} window: {shlex.join(launch_argv)}",
-          flush=True)
+    why = f" ({reason})" if reason else ""
+    print(f"[pmd_watch] launching {label} render window{why}: "
+          f"{shlex.join(launch_argv)}", flush=True)
     try:
         subprocess.Popen(launch_argv)
     except OSError as e:
@@ -726,6 +749,9 @@ def main() -> int:
                          "Honors the one-at-a-time rule (never drives an emulator).")
     args = ap.parse_args()
 
+    if args.engine == "herdr" and args.pane is None:
+        args.pane = os.environ.get("HERDR_PANE_ID")  # explicit herdr inside herdr
+
     if args.detect:
         if args.engine != "auto":
             print(f"[pmd_watch] engine={args.engine} (explicit) pane={args.pane or '-'}")
@@ -744,22 +770,27 @@ def main() -> int:
         if args.engine == "launch":
             if args.follow:
                 args.engine = "blocks"  # text-only: blocks draws the panel fine
-            elif _spawn_render_window(args, maximize=args.fullscreen):
-                return 0
             else:
+                r = _spawn_render_window(args, maximize=args.fullscreen,
+                                         reason=detect_note)
+                if r is True:
+                    return 0
+                if r is None:
+                    return 2        # emulator busy: message already printed
                 args.engine = "blocks"  # nothing launchable: render in place
         elif args.pane is None:
             args.pane = auto_pane       # herdr pane id from the environment
-    elif args.engine == "herdr" and args.pane is None:
-        args.pane = os.environ.get("HERDR_PANE_ID")  # explicit herdr inside herdr
 
     if args.fullscreen:
         args.fps = 0.0  # render every iteration (max fps)
         if args.engine == "ghostty":
             # spawn a maximized render window; the child renders fullscreen in
             # place. explicit herdr/blocks/none fullscreen: old in-pane behaviour.
-            if _spawn_render_window(args, maximize=True):
+            r = _spawn_render_window(args, maximize=True, reason=detect_note)
+            if r is True:
                 return 0
+            if r is None:
+                return 2        # emulator busy: message already printed
 
     if not args.follow:
         state = Path(args.state) if os.sep in args.state else BASE / args.state
