@@ -43,6 +43,7 @@ macOS/M4 -- Docker (ubuntu:24.04, native arm64) --------------------------+
 | 8 | Attack/move system (X×4 macro, moves+PP) | ✅ |
 | 9 | Generalization: fog-of-war maze, multi-floor train/eval | 🎯 next |
 | 10 | **Combat micro-task** (env+runner, aligned & approach) | ✅ |
+| 11 | **Loot micro-task** (adjacent POKÉ pickup) | ✅ |
 
 ## 3. Verified RAM addresses (NA/US) — from pmdsky-debug
 
@@ -56,8 +57,10 @@ macOS/M4 -- Docker (ubuntu:24.04, native arm64) --------------------------+
   - terrain 0=wall/1=floor/2=water-lava/3=chasm (2 bits), `f_stairs` bit 9
   - visibility @ +0x2: bit0 revealed, bit1 visited (fog-of-war!)
   - room @ +0x7
-- entity table @ `DUNGEON_PTR+0x12B28`: `item_ptrs[64]` (+0xA0), `trap_ptrs[64]`
-  (+0x1A0), `active_monster_ptrs[20]` (+0x50)
+- entity table @ `DUNGEON_PTR+0x12B28`: `item_ptrs[64]` (+0xA0; **stale after
+  pickup**), `trap_ptrs[64]` (+0x1A0), `active_monster_ptrs[20]` (+0x50)
+- live floor item = `tile.object` @ tile+0x10, `entity.type == 3` (ITEM)
+- `MONEY_CARRIED` @ `0x22A4BB8`; `BAG_ITEMS` @ `0x22A3824` (50 × 6B, f_exists bit0)
 - stairs target ~ `gen_info` (+0x40C4) `stairs_pos` (+0x8C20)
 - `leader_hunger_message_tracker` @ +0x799 (warnings at belly 19/9/0)
 
@@ -89,7 +92,28 @@ random on win rate, damage/turn and HP preserved, and matches the trivial
 Tackle-spam baseline. Kill credit fix: settle-loop kill count now feeds the
 reward (was dropped — kills looked free).
 
-## 5. Herdr workspace panes
+## 4c. Loot micro-task results (RL_SKILL_PLAN §5; src/rl/env_loot.py,
+    src/run_loot.py, dev/verify_loot_state.py)
+
+Savestate: walk-to-meet from exp_0300, no teleports. Leader (21,24) facing
+LEFT; POKÉ (id 183, qty 11 → 37 money) adjacent DOWN at (21,25). A second
+POKÉ at (2,20) is unreachable in 20 steps. Pickup is auto on entering the
+tile. Live floor signal is tile.object (item_ptrs stays stale). 8f hold
+does not register on a fresh load; 16f+12f does.
+
+| config | win% | money | steps |
+|--------|------|-------|-------|
+| random | 40% | 14.8 | 13 |
+| no-op  | 0% | 0 | 20 |
+| always-DOWN | 100% | 37 | 1 |
+| **Q (greedy)** | **100%** | **37** | **1** |
+
+Tabular Q (5 actions, 288-state discretization) matches the trivial
+walk-on baseline and beats random/no-op. Same hole as aligned combat:
+the optimal action is obvious (DOWN). Next loot state needs a skip-worthy
+item or a value choice.
+
+---
 
 - agent 01 (main), emulation (game stream), agent-decisions (RL log),
   rl-environment, anki (user's — do not touch)
@@ -99,13 +123,14 @@ reward (was dropped — kills looked free).
 
 ## 6. Next steps
 
-1. **Loot micro-task** (delegated to combat-research wE:p22 in parallel):
-   item pickup macro + value-tier RAM research; build env after it lands.
-2. Generalize reach-stairs with **fog-of-war** (revealed-tile observation) across
-   multiple dungeon floors; held-out evaluation.
-3. Richer reward function from game mechanics (belly/food, EXP/defeats, floor
-   advance).
-4. Algorithm sweep: linear FA / tile-coding → small DQN on the (32,56) map grid
-   ("learn the weights", minimal labeling).
-5. Combat context selector: fight when enemy adjacent / nav when not (the
-   frontier block/unblock loop in run_maze already hints at the handoff).
+1. **Loot hole** — adjacent POKÉ is done (Q = always-DOWN). Next state: a
+   berry / skip-worthy item, or two items with different value, so skip is
+   sometimes correct.
+2. Off-column combat stress — enemy approaching on a diagonal so Tackle-spam
+   is not free. Extend `make_combat_state.py` warmup variants.
+2. Off-column combat stress — enemy approaching on a diagonal so Tackle-spam
+   is not free. Extend `make_combat_state.py` warmup variants.
+3. Context selector — nav-vs-combat-vs-loot via RAM (`enemy_adjacent`,
+   `item_on_tile` / `item_adjacent`, stairs revealed).
+4. Pi deploy — long-run `run_combat --budget-min 240` once watch fullscreen
+   is proven.

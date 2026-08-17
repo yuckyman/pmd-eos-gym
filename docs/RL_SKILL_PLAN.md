@@ -63,10 +63,20 @@ chooses an action; reward on damage/defeat minus HP loss.
 Isolate the loot skill. An item on/near the leader's tile; the agent decides
 pick-up vs skip.
 
-- Observation: item id (RAM `item_ptrs`), leader inventory/bag state.
-- Reward: +item value (berries/money high, sticks/stones low) learned
-  endogenously (no hand labels).
-- Success measure: value collected per floor vs random.
+- Savestate: `tests/scr/loot_ready.state` — walk-to-meet from exp_0300, no
+  teleports. Leader (21,24) facing LEFT; POKÉ (id 183, qty 11 → 37 money) on
+  the floor at (21,25). Pickup is automatic on entering the tile.
+- Observation: money (`MONEY_CARRIED` @ `0x22A4BB8`), bag count (`BAG_ITEMS`
+  @ `0x22A3824`), nearest floor item via **tile.object** (id/qty/dx/dy),
+  3x3 terrain + item presence. `item_ptrs` is stale after pickup — do not
+  use it as the on-floor signal.
+- Actions: `UP/DOWN/LEFT/RIGHT/NO_OP`. Pickup = walk onto the tile (16f hold
+  + 12f settle; 8f hold does not register on a fresh load).
+- Reward: +money gained, −step cost.
+- Success measure: value collected vs random / no-op. always-DOWN is the
+  trivial walk-on heuristic (Tackle-spam analogue).
+- Hole: this floor's only item is money, skip has no competing value. Next
+  loot state wants a berry / skip-worthy item, or multiple items.
 
 ## 6. Navigation: the frontier + warm-start booster
 
@@ -111,6 +121,10 @@ With navigation solid, stress it:
 | render.py missing `import sys` | fixed | NameError in Renderer __init__ |
 | Combat reward: kill credit during move-settle | fixed | settle-loop kill count now feeds the reward (was dropped, made kills look free) |
 | Combat macro timing at its verified floor | tested | settle 100f and gap 30f are the minimum reliable values (settle 60 loses kill credit; gap 25 breaks the menu macro) |
+| **item_ptrs stale after pickup** | **FIXED** (read path) | live on-floor signal is tile.object (tile+0x10, type=ITEM); map_grid ch4 now uses it |
+| **loot_ready POKÉ is money, not bag** | noted | MONEY_CARRIED 0→37; bag stays 0; qty 11 → MONEY_QUANTITY_TABLE[11]=37 |
+| **DOWN 8f hold on loot_ready** | **fixed** | 8f does not register on a fresh load; use 16f+12f (combat turn timing) |
+| **Loot micro-task (adjacent POKÉ)** | DONE | Q greedy 100% / 37 money / 1 step vs random 40%/14.8, noop 0%; matches always-DOWN. Berry/skip state next |
 
 ## 9. Long-attended runs (host or Pi/container)
 

@@ -48,8 +48,15 @@ MONSTER_HP_OFF = 0x10  # monster.hp (current HP)
 MONSTER_IS_ALLY_OFF = 0x8  # monster.is_ally (allied NPC that isn't on the team)
 # entity table offsets inside dungeon
 ENTITY_TABLE_OFF = 0x12B28
-ITEM_PTRS_OFF = 0xA0  # entity_table_hdr.item_ptrs[64]
+ITEM_PTRS_OFF = 0xA0  # entity_table_hdr.item_ptrs[64] — STALE after pickup
 TRAP_PTRS_OFF = 0x1A0  # entity_table_hdr.trap_ptrs[64]
+TILE_OBJECT_OFF = 0x10  # tile.object: live floor binding (item or trap)
+ENTITY_TYPE_ITEM = 3  # enum entity_type
+# bag / money (NA/US, verified on loot_ready.state)
+MONEY_CARRIED_ADDR = 0x22A4BB8
+BAG_ITEMS_ADDR = 0x22A3824  # struct item[50], 6 bytes each, f_exists = flags bit0
+BAG_SLOTS = 50
+ITEM_STRUCT_SIZE = 6
 
 TERRAIN_WALL = 0
 TERRAIN_NORMAL = 1
@@ -101,6 +108,18 @@ class DungeonState:
     enemy_dist: int = -1  # manhattan distance to nearest enemy (-1 when none)
     enemy_adjacent: bool = False  # nearest enemy 1 tile away
     enemy_in_front: bool = False  # nearest enemy on the tile the leader faces
+    # loot (live floor binding = tile.object, NOT item_ptrs which stays stale)
+    money: int = 0
+    bag_count: int = 0
+    item_count: int = 0
+    item_id: int = 0
+    item_qty: int = 0
+    item_x: int = 0
+    item_y: int = 0
+    item_dist: int = -1  # manhattan; -1 when none on floor
+    item_adjacent: bool = False
+    item_in_front: bool = False
+    item_on_tile: bool = False  # leader standing on the item tile
 
     def vector(self) -> np.ndarray:
         """Compact float vector for tabular/linear RL (no pixels)."""
@@ -131,6 +150,14 @@ class DungeonState:
             float(self.enemy_dist),
             float(self.enemy_adjacent),
             float(self.enemy_in_front),
+            float(self.money),
+            float(self.bag_count),
+            float(self.item_count),
+            float(self.item_id),
+            float(self.item_dist),
+            float(self.item_adjacent),
+            float(self.item_in_front),
+            float(self.item_on_tile),
         ]
         return np.asarray(v, dtype=np.float32)
 
@@ -196,6 +223,44 @@ class GameStateReader:
             out.append((p, self._m.s16(info + MONSTER_HP_OFF) or 0, x, y))
         return out
 
+    def bag_count(self) -> int:
+        """Number of occupied bag slots (f_exists). POKÉ does not enter the bag."""
+        n = 0
+        for i in range(BAG_SLOTS):
+            flags = self._m.u8(BAG_ITEMS_ADDR + i * ITEM_STRUCT_SIZE) or 0
+            if flags & 1:
+                n += 1
+        return n
+
+    def floor_items(self) -> list[tuple[int, int, int, int, int]]:
+        """Live floor items as (entity, id, qty, x, y) via tile.object.
+
+        item_ptrs stays populated after pickup (stale). TryLeaderItemPickUp
+        binds/clears tile.object (tile+0x10); that's the on-floor signal.
+        """
+        dp = self._m.ptr(DUNGEON_PTR_ADDR)
+        if not dp:
+            return []
+        base = dp + TILE_PTRS_OFF
+        out: list[tuple[int, int, int, int, int]] = []
+        for y in range(TILE_ROWS):
+            for x in range(TILE_COLS):
+                tp = self._m.ptr(base + (y * TILE_COLS + x) * 4)
+                if not tp:
+                    continue
+                ent = self._m.ptr(tp + TILE_OBJECT_OFF)
+                if not ent:
+                    continue
+                if (self._m.u32(ent) or 0) != ENTITY_TYPE_ITEM:
+                    continue
+                info = self._m.ptr(ent + ENTITY_INFO_OFF)
+                iid = qty = 0
+                if info:
+                    qty = self._m.u16(info + 2) or 0
+                    iid = self._m.u16(info + 4) or 0
+                out.append((ent, iid, qty, x, y))
+        return out
+
     def map_grid(self) -> np.ndarray:
         """The floor's tile grid: (32, 56, 8) float32 channels =
         [terrain(0..3), stairs, revealed, visited, has_item, has_trap,
@@ -207,12 +272,9 @@ class GameStateReader:
         if not dp:
             return g
         base = dp + TILE_PTRS_OFF
-        items = traps = set()
+        traps = set()
         et = dp + ENTITY_TABLE_OFF
         for i in range(64):
-            p = self._m.ptr(et + ITEM_PTRS_OFF + i * 4)
-            if t := _entity_tile(self._m, p):
-                items.add(t)
             p = self._m.ptr(et + TRAP_PTRS_OFF + i * 4)
             if t := _entity_tile(self._m, p):
                 traps.add(t)
@@ -240,7 +302,10 @@ class GameStateReader:
                 g[y, x, 2] = float(revealed)
                 g[y, x, 3] = float(bool(vis & 2))  # f_visited
                 if revealed:
-                    g[y, x, 4] = float((x, y) in items)
+                    obj = self._m.ptr(tp + TILE_OBJECT_OFF)
+                    g[y, x, 4] = float(
+                        bool(obj) and (self._m.u32(obj) or 0) == ENTITY_TYPE_ITEM
+                    )
                     g[y, x, 5] = float((x, y) in traps)
                     g[y, x, 6] = float((x, y) in enemies)
                     g[y, x, 7] = float((x, y) in allies)
@@ -326,6 +391,24 @@ class GameStateReader:
         s.stepped_on_stairs = bool(self._m.u8(dp + 0x5) or 0)
         s.end_floor = bool(self._m.u8(dp + 0x6) or 0)
         s.hunger_tracker = self._m.u8(dp + HUNGER_TRACKER_OFF) or 0
+        s.money = self._m.u32(MONEY_CARRIED_ADDR) or 0
+        s.bag_count = self.bag_count()
+        items = self.floor_items()
+        s.item_count = len(items)
+        if items:
+            def ikey(it):
+                return abs(it[3] - s.leader_x) + abs(it[4] - s.leader_y)
+            nearest = min(items, key=ikey)
+            s.item_id, s.item_qty = nearest[1], nearest[2]
+            s.item_x, s.item_y = nearest[3], nearest[4]
+            s.item_dist = ikey(nearest)
+            s.item_adjacent = s.item_dist == 1
+            s.item_on_tile = s.item_dist == 0
+            if 0 <= s.facing < 4:
+                fdx, fdy = DIR_STEP[s.facing]
+                s.item_in_front = (s.item_x, s.item_y) == (
+                    s.leader_x + fdx, s.leader_y + fdy
+                )
         s.valid = True
 
         # Cache: the leader entity goes null during walk animations; keep the
@@ -350,4 +433,13 @@ class GameStateReader:
             s.enemy_adjacent = self._last.enemy_adjacent
             s.enemy_in_front = self._last.enemy_in_front
             s.stairs_dist = abs(s.leader_x - s.stairs_x) + abs(s.leader_y - s.stairs_y)
+            if s.item_count:
+                s.item_dist = abs(s.leader_x - s.item_x) + abs(s.leader_y - s.item_y)
+                s.item_adjacent = s.item_dist == 1
+                s.item_on_tile = s.item_dist == 0
+                if 0 <= s.facing < 4:
+                    fdx, fdy = DIR_STEP[s.facing]
+                    s.item_in_front = (s.item_x, s.item_y) == (
+                        s.leader_x + fdx, s.leader_y + fdy
+                    )
         return s
