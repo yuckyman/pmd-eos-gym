@@ -110,3 +110,27 @@ With navigation solid, stress it:
 | **Combat micro-task (approach, dist 3)** | DONE | enemy chases onto your facing; Tackle-spam still wins (path is kind) — retest with off-column enemy later |
 | render.py missing `import sys` | fixed | NameError in Renderer __init__ |
 | Combat reward: kill credit during move-settle | fixed | settle-loop kill count now feeds the reward (was dropped, made kills look free) |
+| Combat macro timing at its verified floor | tested | settle 100f and gap 30f are the minimum reliable values (settle 60 loses kill credit; gap 25 breaks the menu macro) |
+
+## 9. Long-attended runs (host or Pi/container)
+
+The combat run can go unattended for hours on one command (container paths
+auto-detected; the RL lock keeps a single emulator owner). Checkpoints +
+`--resume` mean an interrupted run picks up where it stopped; per-episode CSV
+supports later plotting; progress evals are greedy (deterministic).
+
+```bash
+# host (macOS)
+PYTHONPATH=src nohup python3 src/run_combat.py --budget-min 240 \
+    --state tests/scr/combat_ready.state --tag overnight --checkpoint tests/rl/combat_q.npz &
+
+# Pi / container (auto-uses /opt/cores core + /app/roms; headless)
+docker compose run --rm agent python3 -m run_combat --budget-min 240 \
+    --state tests/scr/combat_approach.state --tag pi-night --checkpoint /app/tests/rl/combat_q.npz
+
+# resume after an interrupt
+python3 -m run_combat --resume --budget-min 240 --checkpoint tests/rl/combat_q.npz ...
+```
+
+Artifacts: `tests/rl/combat_q.npy` (npz: `q` + `ep`), `tests/rl/combat_train.csv`
+(reward/win/dmg/steps/eps per episode), `tests/rl/combat_run.log`.
