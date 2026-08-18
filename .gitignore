@@ -1,11 +1,18 @@
 # pmd-agent / rl-mystery-dungeon
 PLAN.md
+.DS_Store
+nohup.out
+*.out
 
-# The ROM is copyrighted; never commit it.
+# The ROM and cartridge saves are copyrighted; never commit them.
 roms/
+*.nds
+*.srm
+*.sav
 
 # Savestates (runtime artifacts; archive in backup/)
 tests/scr/
+*.state
 backup/
 
 # Captures / logs / generated artifacts
@@ -20,3 +27,5 @@ __pycache__/
 # Third-party core binaries (baked into the image / from releases; not source)
 docker/core/*.so
 dev/core-macos/*.dylib
+*.dylib
+*.so
