@@ -23,14 +23,13 @@ macOS/M4 -- Docker (ubuntu:24.04, native arm64) --------------------------+
 | Layer | Role |
 |-------|------|
 | `src/emulator/` | `Emulator` session, framebuffer, `GamepadDriver`, `MemoryReader`. |
-| `src/environment/` | `game_state.py` (RAM dungeon state), `pmd.py` (pixel env, milestones). |
-| `src/rl/` | `dungeon_env.py` base, task envs, `render.py` (RGB stream), trainers. |
-| `src/agents/` | `FrontierExplorer`, `skills.py` context selector, baselines. |
+| `src/environment/` | `PmdEnv` (Gymnasium), RAM reader, actuators, task wrappers. |
+| `src/rl/` | Tabular / linear Q backends, `run_train` helpers. |
+| `src/agents/` | `FrontierExplorer`, combat policy, `skills.py` context selector. |
 | `dev/` | `pmd_watch.py`, `play.py`, `kitty.py`, `herdr_graphics.py`, battery helpers. |
 
-**Entrypoints:** `run_train`, `run_maze`, `run_explore`, `probe`, `verify_state`,
-`dev/play.py`, `dev/pmd_watch.py`. Legacy `run_combat` / `run_loot` / `run_rl`
-delegate to `run_train`.
+**Entrypoints:** `run_train` (`--task combat|loot`), `run_maze` (optional experiment),
+`run_explore`, `probe`, `verify_state`, `dev/play.py`, `dev/pmd_watch.py`.
 
 **Session model:** no auto-boot on startup. RL, probe, and verify load
 `tests/scr/*.state` or call `boot:N`. Full play from intro uses battery
@@ -45,15 +44,15 @@ delegate to `run_train`.
 | 1 | Load ROM, receive framebuffer, save PNG (artificial retina) | ✅ |
 | 2 | Inject controller input → observe changed frame | ✅ |
 | 3 | Savestates exact (round-trip diff 0.0) + pixel-exact determinism | ✅ |
-| 4 | `PMDSkyEnv` (reset/step/render/save/load, dual-screen obs) 15/15 tests | ✅ |
-| 5 | RandomAgent — sensorimotor loop proven (~250 emu-fps, 4× realtime) | ✅ |
+| 4 | Dual-screen framebuffer obs (now `PmdEnv.render`) | ✅ |
+| 5 | Sensorimotor loop (inputs register, frames advance) | ✅ |
 | 6 | RAM reader + dungeon entry (scripted the full intro route) | ✅ |
 | 7 | Reach-stairs tabular Q on one floor: **100% reach, ~13 steps avg** (random 22%) | ✅ |
 | 8 | Attack/move system (X×4 macro, moves+PP) | ✅ |
 | 9 | Fog-of-war maze generalization (`run_maze`, linear Q, floor 2 eval) | 🎯 ongoing |
 | 10 | **Combat micro-task** (env + `run_train --task combat`) | ✅ |
 | 11 | **Loot micro-task** (adjacent POKÉ pickup) | ✅ |
-| 12 | **Canonical `DungeonEnv` + unified `run_train`** | ✅ |
+| 12 | **Gymnasium `PmdEnv` + unified `run_train`** | ✅ |
 | 13 | **Watch path: raw RGB stream** (Ghostty default; PNG `live_frame` removed) | ✅ |
 | 14 | **Frontier explore + BFS** (`run_explore`, learned frontier) | ✅ |
 | 15 | **Destiny Tower** (`play_1786981745.state`, dungeon 104) F1→F2 | ✅ proven |
@@ -92,10 +91,11 @@ delegate to `run_train`.
 - **Overfit**: memorizes the path to fixed stair tile (19,7) — action dist
   LEFT-heavy. Does not generalize to new floors (see maze experiment).
 
-`--task stairs` is the **legacy combined wanderer** — do not extend. Prefer
-`run_explore` (heuristic) + `run_maze` (fog RL) or Destiny Tower training.
+The stairs tabular Q (`--task stairs`) was **retired**. Prefer
+`run_explore` (heuristic BFS) for navigation. `run_maze` remains as an optional
+fog-Q experiment, not the nav skill.
 
-### 4b. Combat micro-task (`env_combat.py`, `run_train --task combat`,
+### 4b. Combat micro-task (`run_train --task combat`,
     `dev/make_combat_state.py`)
 
 Savestates built WITHOUT RAM teleports (teleports desync combat targeting —
@@ -118,7 +118,7 @@ does not mash MOVE1.
 
 Verify: `PYTHONPATH=src python3 -m verify_state combat`
 
-### 4c. Loot micro-task (`env_loot.py`, `run_train --task loot`)
+### 4c. Loot micro-task (`run_train --task loot`)
 
 Savestate: walk-to-meet from exp_0300, no teleports. Leader (21,24) facing
 LEFT; POKÉ (id 183, qty 11 → 37 money) adjacent DOWN at (21,25). A second
@@ -194,7 +194,7 @@ PYTHONPATH=src python3 -u -m run_explore tests/scr/play_1786981745.state \
 Flags: `--heal` / `--heal-eps` / `--heal-below`; `--until-floor N` (0 = ∞);
 `--endless` (implies ∞ floors/steps, disables learning window, bottom-screen SDL).
 
-### 4e. Maze generalization (`run_maze`, `env_maze.py`, `linear_q.py`)
+### 4e. Maze generalization (`run_maze`, `linear_q.py`)
 
 Train tile-coded linear Q on floor 1 (`exp_0300.state`); eval on held-out
 `floor_2.state`. Movement-only action space, fog-of-war obs, relative stairs
@@ -255,4 +255,5 @@ Only one emulator-driving process (`tests/rl/agent.lock`).
 | [RL_SKILL_PLAN.md](RL_SKILL_PLAN.md) | Skill hierarchy, evidence table, snag log |
 | [pmdsky-research.md](pmdsky-research.md) | Verified game data |
 | [attack-moves.md](attack-moves.md) | Move macro timings |
+| [bag-menu.md](bag-menu.md) | Item eat/use/throw macros (still masked) |
 | [watch-fps.md](watch-fps.md) | Display performance notes |

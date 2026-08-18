@@ -51,8 +51,8 @@ A **context selector** (`src/agents/skills.py`) picks the active skill:
 3. `nav_bfs` if the minimap stairs square is revealed
 4. `nav_explore` otherwise
 
-`--task stairs` (tabular Q over leader `(x,y)`) is the **legacy combined wanderer**.
-Do not spend budget trying to make it generalize.
+Navigation to a revealed stairs square is **BFS** (`run_explore`), not tabular Q
+over leader `(x,y)`. That wanderer (`--task stairs`) was retired.
 
 Explore uses an 8-weight linear Q model over candidate frontiers (distance,
 door/corridor, heading continuity, reversal, native `f_visited`, nearby fog,
@@ -172,15 +172,15 @@ supports later plotting; progress evals are greedy (deterministic).
 
 ```bash
 # host (macOS)
-PYTHONPATH=src nohup python3 src/run_combat.py --budget-min 240 \
-    --state tests/scr/combat_ready.state --tag overnight --checkpoint tests/rl/combat_q.npz &
+PYTHONPATH=src nohup python3 -m run_train --task combat --budget-min 240 \
+    --state tests/scr/combat_ready.state --checkpoint tests/rl/combat_q.npy &
 
-# Pi / container (auto-uses /opt/cores core + /app/roms; headless)
-docker compose run --rm agent python3 -m run_combat --budget-min 240 \
-    --state tests/scr/combat_approach.state --tag pi-night --checkpoint /app/tests/rl/combat_q.npz
+# Pi / container
+docker compose run --rm agent python3 -m run_train --task combat --budget-min 240 \
+    --state tests/scr/combat_approach.state --checkpoint /app/tests/rl/combat_q.npy
 
 # resume after an interrupt
-python3 -m run_combat --resume --budget-min 240 --checkpoint tests/rl/combat_q.npz ...
+python3 -m run_train --task combat --resume --budget-min 240 --checkpoint tests/rl/combat_q.npy
 ```
 
 Artifacts: `tests/rl/combat_q.npy` (npz: `q` + `ep`), `tests/rl/combat_train.csv`

@@ -1,8 +1,8 @@
 """Step-runner probe: scripted boot, tap, save/load for savestate authoring.
 
 Uses the same Emulator session lifecycle as RL training and pmd_watch — one
-core, load_state with memory invalidate, shared tap timings. No PMDSkyEnv
-auto-boot (call boot:1800 for intro route, or load:NAME for mid-game).
+core, load_state with memory invalidate, shared tap timings. No auto-boot
+(call boot:1800 for intro route, or load:NAME for mid-game).
 
 Ops:
     boot:N          run N frames from current ROM session (use boot:1800 for intro)
@@ -36,7 +36,7 @@ from pathlib import Path
 
 from emulator import Emulator
 from environment.game_state import GameStateReader
-from rl.emulator_macros import (
+from environment.actuators import (
     EXPLORE_GAP,
     EXPLORE_PRESS,
     POST_LOAD_FRAMES,

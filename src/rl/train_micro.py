@@ -10,12 +10,14 @@ import numpy as np
 from agents.combat import (
     ATTACK_ACTION,
     COMBAT_N_STATES,
+    N_ACTIONS,
+    WAIT,
     combat_state_index,
     legal_actions,
     masked_argmax,
 )
-from rl.env_combat import ACTIONS as COMBAT_ACTIONS
-from rl.env_loot import ACTIONS as LOOT_ACTIONS
+from environment.actions import DIR_DOWN, encode_action
+from rl.paths import rl_dir
 
 LR = 0.2
 GAMMA = 0.95
@@ -55,17 +57,28 @@ class TabularQ:
 
 # --- combat discretization -------------------------------------------------
 
-COMBAT_N_ACTIONS = len(COMBAT_ACTIONS)
+COMBAT_N_ACTIONS = N_ACTIONS
 COMBAT_MAX_STEPS = 60
 COMBAT_BASELINES = ("random", "noop", "atk")
 COMBAT_EPS_DECAY = 0.995
 
 
+def _legal(env, state=None):
+    if hasattr(env, "action_masks"):
+        mask = np.asarray(env.action_masks())
+        ids = [i for i, v in enumerate(mask) if v]
+        if ids:
+            return ids
+    if state is not None:
+        return legal_actions(state)
+    return list(range(N_ACTIONS))
+
+
 def combat_action(
     env, mode: str, agent, s: int, rng: np.random.Generator, greedy: bool = False,
 ) -> int:
-    st = env.reader.read_state()
-    legal = legal_actions(st)
+    st = env.unwrapped.reader.read_state() if hasattr(env, "unwrapped") else env.reader.read_state()
+    legal = _legal(env, st)
     if mode == "q":
         if greedy:
             return int(masked_argmax(agent.q[s], legal))
@@ -73,24 +86,25 @@ def combat_action(
     if mode == "random":
         return int(legal[rng.integers(len(legal))])
     if mode == "noop":
-        return COMBAT_N_ACTIONS - 1
+        return WAIT if WAIT in legal else legal[-1]
     if mode in ("atk", "m1"):
-        return ATTACK_ACTION
+        return ATTACK_ACTION if ATTACK_ACTION in legal else legal[0]
     raise ValueError(mode)
 
 
 def run_combat_episode(env, agent, mode: str, rng, renderer=None, greedy: bool = False) -> dict:
-    obs = env.reset()
+    obs, info = env.reset()
     s = combat_state_index(obs)
     total = 0.0
-    info = None
+    info = info
     for _ in range(COMBAT_MAX_STEPS):
         a = combat_action(env, mode, agent, s, rng, greedy=greedy)
-        obs, r, done, info = env.step(a)
+        obs, r, terminated, truncated, info = env.step(a)
+        done = terminated or truncated
         total += r
         s1 = combat_state_index(obs)
         if mode == "q" and not greedy:
-            agent.update(s, a, r, s1, done, legal_actions(info["state"]))
+            agent.update(s, a, r, s1, done, legal_actions(info["dungeon"]))
         s = s1
         if done:
             break
@@ -113,11 +127,9 @@ def combat_averaged(env, agent, mode: str, n: int, rng, renderer=None, greedy: b
 
 
 def train_combat(env, args, rng, renderer, log) -> int:
-    from rl.paths import _RL
-
-    log_path = str(_RL / "combat_run.log")
-    q_path = args.checkpoint or str(_RL / "combat_q.npy")
-    csv_path = str(_RL / "combat_train.csv")
+    log_path = str(rl_dir() / "combat_run.log")
+    q_path = args.checkpoint or str(rl_dir() / "combat_q.npy")
+    csv_path = str(rl_dir() / "combat_train.csv")
     Path(log_path).parent.mkdir(parents=True, exist_ok=True)
 
     log("-- baselines --")
@@ -203,59 +215,77 @@ def train_combat(env, args, rng, renderer, log) -> int:
 
 # --- loot discretization -----------------------------------------------------
 
-LOOT_N_ACTIONS = len(LOOT_ACTIONS)
+LOOT_N_ACTIONS = N_ACTIONS
 LOOT_MAX_STEPS = 20
 LOOT_BASELINES = ("random", "noop", "down")
 LOOT_EPS_DECAY = 0.99
-
-I_FACING = 2
-I_DX = 5
-I_DY = 6
-I_FRONT = 8
-I_ADJ = 9
-I_PRESENT = 10
-LOOT_N_STATES = 4 * 3 * 3 * 2 * 2 * 2
+LOOT_N_STATES = 8 * 3 * 3 * 2 * 2 * 2
+DOWN_ACTION = encode_action("walk", dir=DIR_DOWN)
 
 
-def loot_state_index(obs: np.ndarray) -> int:
-    facing = int(obs[I_FACING]) if 0 <= obs[I_FACING] < 4 else 0
-    dx = _sgn(obs[I_DX]) + 1
-    dy = _sgn(obs[I_DY]) + 1
-    fr = int(obs[I_FRONT] > 0.5)
-    ad = int(obs[I_ADJ] > 0.5)
-    pr = int(obs[I_PRESENT] > 0.5)
+def _sgn(v: float) -> int:
+    return int(v > 0) - int(v < 0)
+
+
+def loot_state_index(obs) -> int:
+    if isinstance(obs, dict):
+        leader = obs["leader"]
+        facing = int(leader[2]) if 0 <= leader[2] < 8 else 0
+        items = obs["items"]
+        dx = dy = 0.0
+        if float(items[0, 0]) > 0.5:
+            dx = float(items[0, 3]) - float(leader[0])
+            dy = float(items[0, 4]) - float(leader[1])
+        fr = int(float(leader[23]) > 0.5)  # item_on_tile used as "front-ish" if in_front missing
+        # leader[22] = item_adjacent, [23] = item_on_tile; item_in_front isn't in leader vec
+        ad = int(float(leader[22]) > 0.5)
+        pr = int(float(leader[20]) > 0.5)
+        # approximate in-front from facing + dx/dy
+        from environment.actions import DIR_STEP_8
+        if 0 <= facing < 8:
+            fdx, fdy = DIR_STEP_8[facing]
+            fr = int(dx == fdx and dy == fdy)
+        return (((((facing * 3 + (_sgn(dx) + 1)) * 3 + (_sgn(dy) + 1)) * 2 + fr) * 2 + ad) * 2 + pr)
+    facing = int(obs[2]) if 0 <= obs[2] < 8 else 0
+    dx = _sgn(obs[5]) + 1
+    dy = _sgn(obs[6]) + 1
+    fr = int(obs[8] > 0.5)
+    ad = int(obs[9] > 0.5)
+    pr = int(obs[10] > 0.5)
     return (((((facing * 3 + dx) * 3 + dy) * 2 + fr) * 2 + ad) * 2 + pr)
 
 
-def loot_action(mode: str, rng: np.random.Generator) -> int:
+def loot_action(mode: str, rng: np.random.Generator, env=None) -> int:
+    legal = _legal(env) if env is not None else list(range(LOOT_N_ACTIONS))
     if mode == "random":
-        return int(rng.integers(LOOT_N_ACTIONS))
+        return int(legal[rng.integers(len(legal))])
     if mode == "noop":
-        return LOOT_N_ACTIONS - 1
+        return WAIT if WAIT in legal else legal[-1]
     if mode == "down":
-        return 1
+        return DOWN_ACTION if DOWN_ACTION in legal else legal[0]
     raise ValueError(mode)
 
 
 def run_loot_episode(env, agent, mode: str, rng, renderer=None, greedy: bool = False) -> dict:
-    obs = env.reset()
+    obs, info = env.reset()
     s = loot_state_index(obs)
     total = 0.0
-    info = None
     for _ in range(LOOT_MAX_STEPS):
+        legal = _legal(env)
         if mode == "q":
             a = (
-                int(np.argmax(agent.q[s]))
+                int(masked_argmax(agent.q[s], legal))
                 if greedy
-                else agent.choose(s, rng, LOOT_N_ACTIONS)
+                else agent.choose(s, rng, legal)
             )
         else:
-            a = loot_action(mode, rng)
-        obs, r, done, info = env.step(a)
+            a = loot_action(mode, rng, env)
+        obs, r, terminated, truncated, info = env.step(a)
+        done = terminated or truncated
         total += r
         s1 = loot_state_index(obs)
         if mode == "q" and not greedy:
-            agent.update(s, a, r, s1, done)
+            agent.update(s, a, r, s1, done, legal)
         s = s1
         if done:
             break
@@ -274,10 +304,8 @@ def loot_averaged(env, agent, mode: str, n: int, rng, renderer=None, greedy: boo
 
 
 def train_loot(env, args, rng, renderer, log) -> int:
-    from rl.paths import _RL
-
-    q_path = args.checkpoint or str(_RL / "loot_q.npy")
-    csv_path = str(_RL / "loot_train.csv")
+    q_path = args.checkpoint or str(rl_dir() / "loot_q.npy")
+    csv_path = str(rl_dir() / "loot_train.csv")
 
     log("-- baselines --")
     base = {}

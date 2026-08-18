@@ -25,7 +25,6 @@ from agents.combat import (
     CombatPolicy,
     HEAL_PER_HP,
     MOVE_ACTION_BASE,
-    TURN_ACTION_BASE,
     combat_state_index_from_state,
     combat_step_reward,
     defeated_enemy_tiles,
@@ -34,17 +33,17 @@ from agents.combat import (
     tiebreak_tile,
 )
 from agents.heuristic import FrontierExplorer, revealed_stairs_xy
-from emulator import Emulator, SdlView, ViewClosed
-from environment.game_state import GameStateReader
-from rl.emulator_macros import (
+from emulator import SdlView, ViewClosed
+from environment.actions import ACTION_NAMES, WAIT, dir_from_delta
+from environment.pmd_env import PmdEnv
+from environment.actuators import (
     ACTION_REPEAT,
     SETTLE_FRAMES,
     dismiss_messages,
     tap,
-    tap_ab,
     tap_b,
 )
-from rl.lock import LockHeld, agent_lock
+from emulator.lock import LockHeld, agent_lock
 from rl.learning_view import (
     DEFAULT_PATH as LEARNING_LIVE_PATH,
     LearningTelemetry,
@@ -74,7 +73,7 @@ def adjacent_enemy_tiles(reader, state=None) -> set[tuple[int, int]]:
     for _addr, hp, x, y in reader.enemies():
         if hp <= 0:
             continue
-        if abs(x - lx) + abs(y - ly) == 1:
+        if max(abs(x - lx), abs(y - ly)) == 1:
             out.add((x, y))
     return out
 
@@ -100,7 +99,7 @@ def wait_heal(env, reader, combat: CombatPolicy, settle: int):
     before = reader.read_state()
     adj_before = adjacent_enemy_tiles(reader, before)
     hp0 = before.hp or 0
-    tap_ab(env)
+    env.step(WAIT)
     env.run_frames(settle)
     after = reader.read_state()
     adj_after = adjacent_enemy_tiles(reader, after)
@@ -196,30 +195,12 @@ def _floor_cleared(
         view.set_title(f"pmd — Destiny Tower F{new_floor}")
 
 
-def step_one_tile(env, reader, button: str, max_hold: int, settle: int):
-    """Hold only until RAM reports the first tile transition, then release.
-
-    Fixed 16-frame holds can cross two tiles. When BFS targets the intervening
-    tile that creates a 35→37→35 overshoot loop even though the route is sound.
-    """
-    before = reader.read_state()
-    origin = (before.leader_x, before.leader_y)
-    moved = False
-    gamepad = env.gamepad
-    gamepad.press(button)
-    try:
-        for _ in range(max(1, max_hold)):
-            env.run_frames(1)
-            state = reader.read_state()
-            if state.valid and (state.leader_x, state.leader_y) != origin:
-                moved = True
-                break
-    finally:
-        gamepad.release_all()
-    env.run_frames(settle)
-    state = reader.read_state()
-    moved = moved or (state.leader_x, state.leader_y) != origin
-    return state, moved
+def step_one_tile(env, reader, dir_index: int, max_hold: int, settle: int):
+    """Hold R+dir until RAM reports the first tile transition, then release."""
+    env.action_repeat = max_hold
+    env.settle_frames = settle
+    moved = env.step_tile(dir_index)
+    return reader.read_state(), moved
 
 
 def _fight(env, reader, policy: CombatPolicy, enemy_xy: tuple[int, int] | None) -> tuple[str, frozenset[tuple[int, int]]]:
@@ -229,14 +210,15 @@ def _fight(env, reader, policy: CombatPolicy, enemy_xy: tuple[int, int] | None) 
     before_enemies = list(reader.enemies())
     idx = combat_state_index_from_state(s, enemy_xy)
     a = policy.act(s, idx, enemy_xy, reader=reader)
-    name = policy.execute(env, a, s)
+    env.step(a)
+    name = ACTION_NAMES[a] if 0 <= a < len(ACTION_NAMES) else f"?{a}"
     after_enemies = list(reader.enemies())
     killed = defeated_enemy_tiles(before_enemies, after_enemies)
     still = False
     if enemy_xy is not None:
         still = enemy_xy in {(e[2], e[3]) for e in after_enemies if e[1] > 0}
     s1 = reader.read_state()
-    if MOVE_ACTION_BASE <= a < TURN_ACTION_BASE and still and s1.enemy_hp >= hp0:
+    if MOVE_ACTION_BASE <= a < MOVE_ACTION_BASE + 4 and still and s1.enemy_hp >= hp0:
         policy.note_useless(a - MOVE_ACTION_BASE)
         name = f"{name} (no dmg, dropping)"
     r, done = combat_step_reward(s, s1, a, still)
@@ -457,8 +439,8 @@ def main() -> int:
                 view = SdlView.open("pmd-explore", screen=sdl_screen)
                 if view is None:
                     print("[explore] no SDL window — continuing headless", file=sys.stderr)
-            with Emulator(rom_path=rom, core_path=core, quiet_logs=True) as env:
-                env.load_state(initial_state)
+            with PmdEnv(state_path=state_path, rom_path=rom, core_path=core) as env:
+                env.reset()
                 if view is not None:
                     env.attach_view(view)
                 if args.speed and args.speed > 0:
@@ -481,7 +463,7 @@ def main() -> int:
                     env.set_frame_hook(stream_rgb)
                 env.run_frames(5)
                 env.sync_clock()
-                reader = GameStateReader(env.memory)
+                reader = env.reader
                 reader.note_ui_idle()
                 steps = 0
                 s = reader.read_state()
@@ -677,17 +659,15 @@ def main() -> int:
                             repeat_foe_bouts = 0
                         stuck = 0
                     else:
-                        btn = {
-                            (-1, 0): "LEFT", (1, 0): "RIGHT",
-                            (0, -1): "UP", (0, 1): "DOWN",
-                        }.get((mx - leader[0], my - leader[1]))
-                        if btn is None:
+                        d = dir_from_delta(mx - leader[0], my - leader[1])
+                        if d is None:
                             stop = (
                                 f"non-adjacent target {move} from {leader} "
                                 f"after {steps} steps"
                             )
                             print(f"[explore] {stop}", flush=True, file=sys.stderr)
                             break
+                        btn = d
                         before = leader
                         if (
                             explorer.last_skill == "explore"
@@ -701,7 +681,7 @@ def main() -> int:
                                 file=sys.stderr,
                             )
                         s, moved = step_one_tile(
-                            env, reader, btn, args.hold, args.settle,
+                            env, reader, d, args.hold, args.settle,
                         )
                         if not moved:
                             env.run_frames(24)

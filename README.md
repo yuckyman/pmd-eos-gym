@@ -53,21 +53,27 @@ Use these terms with one meaning only.
 |------|---------|
 | `docker/` | The image definition. |
 | `roms/` | The game file. Do not commit this file. |
-| `src/emulator/` | Emulator session, input, memory, framebuffer. |
-| `src/environment/` | RAM state reader (`game_state.py`), pixel env (`pmd.py`). |
-| `src/rl/` | `DungeonEnv` base, task envs, trainers, `render.py` (RGB stream). |
-| `src/agents/` | Heuristic explorers (frontier) and baselines. |
+| `src/emulator/` | Generic melonDS/libretro: session, RAM, joypad, savestate, SDL. No PMD knowledge. |
+| `src/environment/` | `PmdEnv` (Gymnasium), RAM reader, actuators, task reward wrappers. |
+| `src/rl/` | Tabular / linear Q backends, `run_train` helpers, view/lock shims. |
+| `src/agents/` | Frontier explorer and combat policy (consumers of `PmdEnv`, not the emulator). |
 | `dev/` | `pmd_watch`, `play`, `kitty`/`herdr_graphics`, battery save helpers. |
 | `tests/scr/` | Savestates (`.state`) and capture PNGs. |
 | `tests/rl/` | Training logs, Q checkpoints, `agent.lock`. |
-| `docs/` | Research, progress, attack-move timings. |
+| `docs/` | Research, progress, attack-move and bag-menu timings. |
+
+**Env contract (`environment.PmdEnv`)**
+
+One Gymnasium env. Base reward is 0. Combat / loot / maze rewards live in wrappers (`CombatTask`, `LootTask`, `MazeTask`). Observation is a `Dict` of arrays (`map`, `leader`, `moves`, `enemies`, `items`, `bag`, `bag_topk`, `bag_topk_index`, `action_mask`) — not `DungeonState.vector()`. Action space is `Discrete(34)`: walk 8-dir (always R+d-pad), turn 8-dir, MOVE1–4, ATTACK, WAIT (A+B pass-turn), then 12 top-k item verbs (masked until `docs/bag-menu.md` is verified). The same mask is in `obs["action_mask"]`, `info["action_mask"]`, and `env.action_masks()`. `info["dungeon"]` is the dataclass for heuristics only.
+
+Import rule: `emulator` does not import `environment` / `rl` / `agents`. `environment` imports `emulator` only. `rl` / `agents` import `environment`, not `emulator` (CLI may attach views and the process lock).
 
 **Canonical entrypoints**
 
 | Tool | Role |
 |------|------|
-| `python3 -m run_train --task …` | Train RL (stairs, combat, loot; maze delegates to `run_maze`). |
-| `python3 -m run_maze` | Fog-of-war maze generalization (linear Q, eval on floor 2). |
+| `python3 -m run_train --task …` | Train RL (`combat` or `loot`). |
+| `python3 -m run_maze` | Optional fog-of-war maze Q experiment (not the nav skill). |
 | `python3 -m run_explore` | Learned frontier selection → BFS to stairs (SDL window). |
 | `python3 -m probe …` | Scripted boot/tap/save/load for savestate authoring. |
 | `python3 -m verify_state …` | Check savestate contracts (loot, combat). |
@@ -138,7 +144,7 @@ scale). The agent does not need pixels. No window unless you watch.
 
 ```
 PYTHONPATH=src python3 -m run_train --task loot --render
-PYTHONPATH=src python3 -m run_train --task stairs --state tests/scr/play_1786981745.state --render
+PYTHONPATH=src python3 -m run_train --task combat --render
 ```
 
 Kitty / herdr (opt-in):
@@ -210,22 +216,18 @@ Use `--render` on trainers (SDL window) or `dev/play.py`.
 
 ## 7. How to Run RL
 
-### `run_train` (loot, combat, stairs)
+### `run_train` (loot, combat)
 
 ```
 PYTHONPATH=src python3 -m run_train --task loot
 PYTHONPATH=src python3 -m run_train --task combat --episodes 60
-PYTHONPATH=src python3 -m run_train --task stairs --render
-PYTHONPATH=src python3 -m run_train --task stairs \
-  --state tests/scr/play_1786981745.state --episodes 120 --render
+PYTHONPATH=src python3 -m run_train --task combat --render
 ```
 
 | Task | Env | Default savestate | Notes |
 |------|-----|-------------------|-------|
 | `loot` | adjacent POKÉ pickup | `tests/scr/loot_ready.state` | tabular Q micro-task |
 | `combat` | fight adjacent enemy | `tests/scr/combat_ready.state` | tabular Q micro-task |
-| `stairs` | reach stairs | `tests/scr/exp_0300.state` | legacy combined wanderer — prefer maze or Destiny Tower states |
-| `maze` | fog-of-war stairs | `tests/scr/floor_1.state` | delegates to `run_maze` (see below) |
 
 Common flags:
 
@@ -235,12 +237,10 @@ Common flags:
 | `--engine auto\|sdl\|ghostty\|herdr` | watch backend (`auto` → SDL) |
 | `--pane wE:p21` | herdr pane (only with `--engine herdr`) |
 | `--episodes N` | episode count (default per task in `rl/tasks.py`) |
-| `--budget-min M` | wall-clock cap in minutes (micro tasks) |
+| `--budget-min M` | wall-clock cap in minutes |
 | `--seed N` | RNG seed |
-| `--checkpoint` / `--resume` | Q table checkpoint (micro tasks) |
-| `--speed S` | emulator speed: `0` = uncapped (default), `1` = DS realtime (stairs) |
-| `--max-steps N` | per-episode step cap (stairs default 200) |
-| `--baselines N` | random baseline episodes before Q (stairs default 3) |
+| `--checkpoint` / `--resume` | Q table checkpoint |
+| `--speed S` | emulator speed: `0` = uncapped (default), `1` = DS realtime |
 
 Verify savestate contracts before micro-task training:
 
@@ -249,34 +249,20 @@ PYTHONPATH=src python3 -m verify_state loot
 PYTHONPATH=src python3 -m verify_state combat
 ```
 
-### `run_maze` (generalization experiment)
+### `run_maze` (optional experiment)
 
-Train tile-coded linear Q on floor 1; evaluate on held-out floor 2 layout.
-Uses fog-of-war observations and relative stairs features. Training state is
-`tests/scr/exp_0300.state` (not `floor_1.state`, which starts on the stairs).
+Fog-of-war linear Q on floor 1, eval on floor 2. This is **not** the navigation skill — BFS + `run_explore` is. Training state is `tests/scr/exp_0300.state` (not `floor_1.state`, which starts on the stairs).
 
 ```
 PYTHONPATH=src python3 -m run_maze --episodes 60 --budget-min 25 --render
-PYTHONPATH=src:dev python3 -m run_maze --episodes 150 --budget-min 25 \
-  --render --engine herdr --pane wE:p21 --eval-eps 5 --learner linear
 ```
 
 Maze flags: `--max-steps`, `--eval-eps`, `--actions movement|full`,
 `--learner tabular|linear` (default `linear`).
 
-Long-run example (background):
-
-```
-cd ~/Cursor/pmdeos-agent
-nohup env PYTHONPATH=src:dev python3 -m run_maze --episodes 150 --budget-min 25 \
-  --render --eval-eps 5 > /tmp/run_maze.out 2>&1 &
-```
-
-### Outputs and legacy wrappers
+### Outputs
 
 Logs and checkpoints land in `tests/rl/` (`*_run.log`, `*_q.npy`, `maze_train.csv`).
-
-`run_combat`, `run_loot`, and `run_rl` still work but delegate to `run_train`.
 
 Only one emulator-driving process at a time (`tests/rl/agent.lock`).
 
@@ -284,7 +270,10 @@ Only one emulator-driving process at a time (`tests/rl/agent.lock`).
 
 ## 8. Metrics
 
-The program records these numbers during each run:
+Combat and loot logs (`tests/rl/combat_run.log`, `loot_run.log`) record win rate,
+damage, HP lost, and episode reward.
+
+Explore and the optional maze experiment also record:
 
 | Metric | Meaning |
 |--------|---------|
@@ -292,12 +281,8 @@ The program records these numbers during each run:
 | `avg_steps` | The mean number of steps to find the stairs. |
 | `explored%` | The share of the floor that the agent saw. |
 | `total_hp_lost` | The total damage that the agent received. |
-| `total_hunger_gained` | The total belly points that the agent spent. |
 | `modal_exits` | How many times the agent left a menu. |
-| `failed_moves` | How many times the agent used a move with no result. |
 | `avg_reward` | The mean reward per episode. |
-
-The program writes these numbers to the run log.
 
 ---
 
@@ -412,12 +397,10 @@ The agent learns the strategic choice. The macro does the mechanical work.
 
 ## 10. Important Files
 
-- `src/rl/dungeon_env.py` — canonical savestate-backed env base (macros, lifecycle).
+- `src/environment/pmd_env.py` — Gymnasium world env (RAM obs, Discrete actions).
+- `src/environment/wrappers.py` — combat / loot / maze reward wrappers.
+- `src/environment/actuators.py` — PMD tap timings, load/save state, walk/wait macros.
 - `src/emulator/sdl_view.py` — SDL2 blit window (system libSDL2).
-- `src/emulator/video.py` — numpy unpack of the libretro software framebuffer.
-- `src/rl/render.py` — optional kitty/herdr RGB stream.
-- `src/rl/tasks.py` — task registry and default savestates.
-- `src/rl/emulator_macros.py` — shared tap timings, load/save state, explore gap.
 - `src/probe.py` — scripted boot/tap/save/load (`boot:`, `load:`, `save:`, `explore:`).
 - `dev/play.py` — interactive play (SDL window) and savestate authoring.
 - `dev/kitty.py` — kitty graphics (`transmit_rgb`, `drain_graphics_acks`).
@@ -425,6 +408,7 @@ The agent learns the strategic choice. The macro does the mechanical work.
 - `docs/RL_SKILL_PLAN.md` — skill hierarchy plan (combat, loot, context selector).
 - `docs/pmdsky-research.md` — verified game data.
 - `docs/attack-moves.md` — move macro timings.
+- `docs/bag-menu.md` — item eat/use/throw macros (masked until verified).
 - `docs/watch-fps.md` — display performance notes (`PMD_RENDER_HZ` throttle).
 
 ---
@@ -437,10 +421,10 @@ The agent learns the strategic choice. The macro does the mechanical work.
 - The savestates are exact and reproducible.
 - The agent reaches the stairs on one floor.
 
-### Stage 2 — Complete (maze generalization experiment ongoing)
-- Tile-coded linear Q replaces the plain table for maze training.
-- Fog-of-war observation and relative stairs features.
-- Train on floor 1; eval on held-out floor 2.
+### Stage 2 — Complete (maze Q was a failed nav experiment)
+- Tile-coded linear Q on fog-of-war features did not generalize at greedy.
+- Navigation is BFS + learned frontier selection (`run_explore`), not maze Q.
+- `run_maze` remains as an optional experiment.
 
 ### Stage 3 — Combat and loot micro-tasks complete
 - Tabular Q on combat and loot savestates (`run_train --task combat|loot`).
@@ -448,7 +432,7 @@ The agent learns the strategic choice. The macro does the mechanical work.
 
 ### Stage 4 — Skill hierarchy (in progress)
 - Destiny Tower RL from play savestates (`play_*.state`, e.g. F1 training start).
-- Frontier explore baseline (`run_explore`) and stairs Q (`run_train --task stairs`).
+- Frontier explore baseline (`run_explore`). Stairs tabular Q was retired.
 - Context selector: nav vs combat vs loot from RAM signals.
 - Off-column combat and skip-worthy loot states.
 

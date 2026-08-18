@@ -1,38 +1,44 @@
-"""RL task registry — one place for savestates, env classes, and defaults."""
+"""RL task registry — savestates and env factories."""
 
 from __future__ import annotations
 
-from rl.env import ReachStairsEnv
-from rl.env_combat import CombatEnv
-from rl.env_loot import LootEnv
-from rl.env_maze import MazeEnv
-from rl.paths import scr
+from environment.pmd_env import PmdEnv
+from environment.wrappers import CombatTask, LootTask, MazeTask
+from rl.paths import pick_core, pick_rom, scr
+
+
+def make_pmd(state_path: str, rom_path: str | None = None, core_path: str | None = None) -> PmdEnv:
+    return PmdEnv(
+        state_path=state_path,
+        rom_path=rom_path or pick_rom(),
+        core_path=core_path or pick_core(),
+    )
+
+
+def make_combat_env(state_path: str, rom_path: str = "", core_path: str = "", **_kw):
+    return CombatTask(make_pmd(state_path, rom_path or None, core_path or None))
+
+
+def make_loot_env(state_path: str, rom_path: str = "", core_path: str = "", **_kw):
+    return LootTask(make_pmd(state_path, rom_path or None, core_path or None))
+
+
+def make_maze_env(state_path: str, rom_path: str = "", core_path: str = "", **_kw):
+    """Optional gym factory. Maze training lives in ``run_maze``, not ``run_train``."""
+    return MazeTask(make_pmd(state_path, rom_path or None, core_path or None))
+
 
 TASKS = {
-    "stairs": {
-        "title": "legacy combined wanderer (do not extend)",
-        "env_cls": ReachStairsEnv,
-        "default_state": scr("exp_0300.state"),
-        "default_episodes": 120,
-        "kind": "stairs",
-    },
-    "maze": {
-        "title": "fog-of-war maze / generalization",
-        "env_cls": MazeEnv,
-        "default_state": scr("floor_1.state"),
-        "default_episodes": 60,
-        "kind": "maze",
-    },
     "combat": {
         "title": "combat micro-task",
-        "env_cls": CombatEnv,
+        "env_cls": make_combat_env,
         "default_state": scr("combat_ready.state"),
         "default_episodes": 120,
         "kind": "micro",
     },
     "loot": {
         "title": "loot micro-task",
-        "env_cls": LootEnv,
+        "env_cls": make_loot_env,
         "default_state": scr("loot_ready.state"),
         "default_episodes": 80,
         "kind": "micro",

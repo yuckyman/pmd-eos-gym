@@ -1,15 +1,12 @@
 """Unified RL training entrypoint.
 
-    PYTHONPATH=src:dev python3 -m run_train --task loot
-    PYTHONPATH=src:dev python3 -m run_train --task combat --episodes 60 --render
-    PYTHONPATH=src:dev python3 -m run_train --task maze --budget-min 25
-    PYTHONPATH=src:dev python3 -m run_train --task stairs --episodes 120
+    PYTHONPATH=src python3 -m run_train --task loot
+    PYTHONPATH=src python3 -m run_train --task combat --episodes 60 --render
 
 Live watch: --render opens an SDL window (libretro blit). Kitty/herdr opt-in.
 
     PYTHONPATH=src python3 -m run_train --task combat --episodes 60 --render
     PYTHONPATH=src:dev python3 -m run_train --task loot --render --engine ghostty
-    PYTHONPATH=src:dev python3 -m run_train --task stairs --render --engine herdr --pane wE:p21
 """
 
 from __future__ import annotations
@@ -33,12 +30,12 @@ from rl.train_micro import train_combat, train_loot
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Train RL on a PMD micro-task or maze.")
+    ap = argparse.ArgumentParser(description="Train RL on a PMD combat or loot micro-task.")
     ap.add_argument(
         "--task",
         choices=sorted(TASKS),
         required=True,
-        help="stairs | maze | combat | loot",
+        help="combat | loot",
     )
     ap.add_argument("--state", help="savestate path (default per task)")
     ap.add_argument("--episodes", type=int, default=None)
@@ -64,10 +61,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--speed", type=float, default=0.0,
                     help="emulator speed: 1 = DS realtime, 0 = uncapped (default)")
-    ap.add_argument("--max-steps", type=int, default=None,
-                    help="per-episode step cap (stairs default 200)")
-    ap.add_argument("--baselines", type=int, default=None,
-                    help="random baseline episodes before Q (stairs default 3)")
     args = ap.parse_args(argv)
     reject_deprecated_live_view()
     engine = "sdl" if args.engine == "auto" else args.engine
@@ -77,8 +70,6 @@ def main(argv: list[str] | None = None) -> int:
     ):
         return 0
 
-    # Ghostty child: stderr is the same pty as the RGB stream unless we
-    # peel it off before the first print (spawn also 2>> render_child.log).
     if args.render and os.environ.get("PMD_RENDER_CHILD") == "1":
         from rl.render import detach_stderr_from_tty
 
@@ -90,17 +81,11 @@ def main(argv: list[str] | None = None) -> int:
     state_path = args.state or meta["default_state"]
     rom, core = pick_rom(), pick_core()
 
-    if meta["kind"] == "maze":
-        import run_maze  # noqa: WPS433 — sibling module under src/
-
-        return run_maze.main()
-
     log_path = Path("tests/rl") / f"{args.task}_run.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     fh = open(log_path, "a", buffering=1)
 
     def log(line: str) -> None:
-        # stdout is the kitty-graphics tty when --render ghostty; keep it clean
         print(line, flush=True, file=sys.stderr)
         fh.write(line + "\n")
         fh.flush()
@@ -116,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
     renderer = None
     view = None
     term_video = args.render and engine in ("ghostty", "herdr")
-    if term_video and meta["kind"] != "stairs":
+    if term_video:
         renderer = make_stream_renderer(
             RenderMode.BARE,
             pane=args.pane,
@@ -127,68 +112,22 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with agent_lock():
-            if meta["kind"] == "micro":
-                env = meta["env_cls"](state_path=state_path, rom_path=rom, core_path=core)
-                if renderer is not None:
-                    env.set_stream_renderer(renderer)
-                if view is not None:
-                    env.set_view(view)
-                import numpy as np
+            env = meta["env_cls"](state_path=state_path, rom_path=rom, core_path=core)
+            if args.speed:
+                env.set_speed(args.speed)
+            if renderer is not None:
+                env.set_stream_renderer(renderer)
+            if view is not None:
+                env.set_view(view)
+            import numpy as np
 
-                rng = np.random.default_rng(args.seed)
-                try:
-                    if args.task == "combat":
-                        rc = train_combat(env, args, rng, renderer, log)
-                    else:
-                        rc = train_loot(env, args, rng, renderer, log)
-                finally:
-                    env.close()
-                return rc
-
-            if meta["kind"] == "stairs":
-                import numpy as np
-
-                from rl.env import MAX_STEPS, ReachStairsEnv
-                from rl.train_stairs import TabularQ, train_stairs
-
-                env = ReachStairsEnv(state_path=state_path, rom_path=rom, core_path=core)
-                if args.speed:
-                    env.set_speed(args.speed)
-                if view is not None:
-                    env.set_view(view)
-                agent = TabularQ()
-                rng = np.random.default_rng(args.seed)
-
-                max_steps = args.max_steps if args.max_steps is not None else MAX_STEPS
-                n_baseline = args.baselines if args.baselines is not None else 3
-                log(f"speed={args.speed or 'uncapped'} max_steps={max_steps} baselines={n_baseline}")
-
-                stairs_renderer = make_stream_renderer(
-                    RenderMode.BARE if term_video else RenderMode.NONE,
-                    pane=args.pane,
-                    engine=engine if term_video else "auto",
-                    log_path=str(log_path),
-                )
-                if term_video:
-                    env.set_stream_renderer(stairs_renderer)
-                try:
-                    train_stairs(
-                        env,
-                        agent,
-                        rng,
-                        episode_count=args.episodes,
-                        renderer=stairs_renderer,
-                        t_start=time.time(),
-                        max_steps=max_steps,
-                        n_baseline=n_baseline,
-                    )
-                finally:
-                    stairs_renderer.close()
-                    env.close()
-                return 0
-
-            log(f"unknown task kind {meta['kind']}")
-            return 2
+            rng = np.random.default_rng(args.seed)
+            try:
+                if args.task == "combat":
+                    return train_combat(env, args, rng, renderer, log)
+                return train_loot(env, args, rng, renderer, log)
+            finally:
+                env.close()
     except ViewClosed:
         print("[run_train] sdl window closed", file=sys.stderr)
         return 0

@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from emulator.memory import MemoryReader
+from environment.actions import DIR_STEP_8
 
 DUNGEON_PTR_ADDR = 0x2353538
 STAIRS_FLOOR_CLEAR_POS = 0x8C20  # offset of stairs_pos inside dungeon_generation_info
@@ -43,10 +44,13 @@ TILE_COLS = 56
 ENTITY_INFO_OFF = 0xB4  # entity.info: pointer to struct monster
 MONSTER_MOVES_OFF = 0x124  # struct monster::moves[4]
 MOVE_STRUCT_SIZE = 8  # struct move { flags(0x0, f_exists=bit0), pad(0x1), flags2(0x2), id(0x4), pp(0x6), ginseng(0x7) }
-# entity.animation_id @ +0xB0 encodes facing: 0=DOWN 2=RIGHT 4=UP 6=LEFT (walk + idle groups)
+# entity.animation_id @ +0xB0 encodes facing. Cardinals 0=DOWN 2=RIGHT 4=UP 6=LEFT;
+# odd values are diagonals (1=DOWN_RIGHT … 7=DOWN_LEFT). Idle group is +8.
+# Store 0..7 (see environment.actions.DIR_NAMES).
 ENTITY_ANIM_OFF = 0xB0
-FACING_ANIM_TO_DIR = {0: 0, 2: 1, 4: 2, 6: 3}  # anim id -> dir index (DOWN, RIGHT, UP, LEFT)
-DIR_STEP = ((0, 1), (1, 0), (0, -1), (-1, 0))  # tile offset per dir index
+DIR_STEP = DIR_STEP_8
+# 4-dir leftover (DOWN RIGHT UP LEFT) for older cardinal-only helpers
+DIR_STEP_4 = ((0, 1), (1, 0), (0, -1), (-1, 0))
 ACTIVE_MONSTER_PTRS_OFF = 0x50  # entity_table_hdr.active_monster_ptrs[20]
 MONSTER_IS_NOT_TEAM_OFF = 0x6  # monster.is_not_team_member (enemies + allied NPCs)
 MONSTER_IS_TEAM_LEADER_OFF = 0x7  # monster.is_team_leader
@@ -126,7 +130,7 @@ class DungeonState:
     move_ids: tuple[int, int, int, int] = (0, 0, 0, 0)
     move_pps: tuple[int, int, int, int] = (0, 0, 0, 0)
     move_usable: tuple[bool, bool, bool, bool] = (False, False, False, False)
-    # leader facing dir index: 0=DOWN 1=RIGHT 2=UP 3=LEFT (-1 unknown)
+    # leader facing dir index: 0=DOWN 1=DOWN_RIGHT … 7=DOWN_LEFT (-1 unknown)
     facing: int = -1
     # nearest-enemy summary (enemies = active monsters with is_not_team_member,
     # excluding allied NPCs via is_ally):
@@ -344,14 +348,22 @@ class GameStateReader:
             out.append((p, self._m.s16(info + MONSTER_HP_OFF) or 0, x, y))
         return out
 
+    def bag_slots(self) -> list[tuple[int, int, int]]:
+        """Occupied bag slots as (slot_index, item_id, qty)."""
+        out: list[tuple[int, int, int]] = []
+        for i in range(BAG_SLOTS):
+            base = BAG_ITEMS_ADDR + i * ITEM_STRUCT_SIZE
+            flags = self._m.u8(base) or 0
+            if not (flags & 1):
+                continue
+            qty = self._m.u16(base + 2) or 0
+            iid = self._m.u16(base + 4) or 0
+            out.append((i, iid, qty))
+        return out
+
     def bag_count(self) -> int:
         """Number of occupied bag slots (f_exists). POKÉ does not enter the bag."""
-        n = 0
-        for i in range(BAG_SLOTS):
-            flags = self._m.u8(BAG_ITEMS_ADDR + i * ITEM_STRUCT_SIZE) or 0
-            if flags & 1:
-                n += 1
-        return n
+        return len(self.bag_slots())
 
     def floor_items(self) -> list[tuple[int, int, int, int, int]]:
         """Live floor items as (entity, id, qty, x, y) via tile.object.
@@ -460,10 +472,10 @@ class GameStateReader:
             ly = self._m.s16(leader + 0x6)
             if lx is not None and ly is not None:
                 s.leader_x, s.leader_y = lx, ly
-            # facing from animation id (0=DOWN 2=RIGHT 4=UP 6=LEFT)
+            # facing from animation id (0..7; idle group is +8)
             anim = self._m.u8(leader + ENTITY_ANIM_OFF)
-            if anim in FACING_ANIM_TO_DIR:
-                s.facing = FACING_ANIM_TO_DIR[anim]
+            if anim is not None:
+                s.facing = int(anim) % 8
             # monster info struct (entity.info @ +0xB4) holds belly/hp/etc.
             info = self._m.ptr(leader + 0xB4)
             if info:
@@ -482,7 +494,7 @@ class GameStateReader:
             es = self.enemies()
             s.enemy_count = len(es)
             if es:
-                dx, dy = DIR_STEP[s.facing] if 0 <= s.facing < 4 else (0, 0)
+                dx, dy = DIR_STEP[s.facing] if 0 <= s.facing < 8 else (0, 0)
                 front = (s.leader_x + dx, s.leader_y + dy)
                 def key(e):
                     return abs(e[2] - s.leader_x) + abs(e[3] - s.leader_y)
@@ -518,7 +530,7 @@ class GameStateReader:
             s.item_dist = ikey(nearest)
             s.item_adjacent = s.item_dist == 1
             s.item_on_tile = s.item_dist == 0
-            if 0 <= s.facing < 4:
+            if 0 <= s.facing < 8:
                 fdx, fdy = DIR_STEP[s.facing]
                 s.item_in_front = (s.item_x, s.item_y) == (
                     s.leader_x + fdx, s.leader_y + fdy
@@ -551,7 +563,7 @@ class GameStateReader:
                 s.item_dist = abs(s.leader_x - s.item_x) + abs(s.leader_y - s.item_y)
                 s.item_adjacent = s.item_dist == 1
                 s.item_on_tile = s.item_dist == 0
-                if 0 <= s.facing < 4:
+                if 0 <= s.facing < 8:
                     fdx, fdy = DIR_STEP[s.facing]
                     s.item_in_front = (s.item_x, s.item_y) == (
                         s.leader_x + fdx, s.leader_y + fdy

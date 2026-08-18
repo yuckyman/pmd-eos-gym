@@ -16,7 +16,7 @@ from environment.game_state import (
     PORTRAIT_WINDOW_ID_OFF,
     GameStateReader,
 )
-from rl.emulator_macros import dismiss_messages
+from environment.actuators import dismiss_messages
 
 INFO = 0x02300000
 

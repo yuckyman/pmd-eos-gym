@@ -36,8 +36,64 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from agents.heuristic import FrontierExplorer, revealed_stairs_xy  # noqa: E402
-from rl.env_maze import ACTIONS, MazeEnv  # noqa: E402
+from environment.actions import (  # noqa: E402
+    DIR_DOWN,
+    DIR_LEFT,
+    DIR_RIGHT,
+    DIR_UP,
+    dir_from_delta,
+    encode_action,
+)
+from environment.pmd_env import PmdEnv  # noqa: E402
+from environment.wrappers import MazeTask  # noqa: E402
 from rl.linear_q import TileCodedQ  # noqa: E402
+
+
+class MazeEnv(MazeTask):
+    """MazeTask plus the 4-tuple step / reader helpers this trainer still uses."""
+
+    def __init__(
+        self,
+        state_path,
+        rom_path=None,
+        core_path=None,
+        action_repeat=16,
+        max_steps=600,
+        actions: str = "full",
+    ):
+        env = PmdEnv(
+            state_path=state_path,
+            rom_path=rom_path,
+            core_path=core_path,
+            action_repeat=action_repeat,
+        )
+        super().__init__(env, max_steps=max_steps)
+        self.n_actions = 4 if actions == "movement" else 8
+
+    def reset(self, **kwargs):
+        obs, info = super().reset(**kwargs)
+        return obs
+
+    def step(self, action: int):
+        obs, r, term, trunc, info = super().step(int(action))
+        return obs, r, term or trunc, info
+
+    @property
+    def _reader(self):
+        return self.unwrapped.reader
+
+    def set_stream_renderer(self, renderer) -> None:
+        self.unwrapped.set_stream_renderer(renderer)
+
+    def set_view(self, view) -> None:
+        self.unwrapped.set_view(view)
+
+    def frame(self):
+        return self.unwrapped.frame()
+
+    def use_move(self, n: int) -> None:
+        self.unwrapped.step(encode_action("move", slot=n))
+
 
 CORE = "dev/core-macos/melondsds_libretro.dylib"
 ROM = "roms/pmdsky.us.nds"
@@ -51,8 +107,20 @@ CELL_X, CELL_Y = 8, 8  # coarse position buckets
 DX_BUCKETS = 5  # quantized dx/dy to revealed stairs
 FRAC_BUCKETS = 10
 N_STATES = CELL_X * CELL_Y * 2 * DX_BUCKETS * DX_BUCKETS * FRAC_BUCKETS
-N_ACTIONS = 8  # full: UP/DOWN/LEFT/RIGHT + MOVE1..MOVE4 (movement-only uses 4)
-N_ACTIONS_RUNTIME = 8  # set by main() based on --actions
+MOVE4 = (
+    encode_action("walk", dir=DIR_UP),
+    encode_action("walk", dir=DIR_DOWN),
+    encode_action("walk", dir=DIR_LEFT),
+    encode_action("walk", dir=DIR_RIGHT),
+)
+N_ACTIONS = 8  # 8-dir walk
+N_ACTIONS_RUNTIME = 8
+
+
+def _to_env_action(a: int) -> int:
+    if N_ACTIONS_RUNTIME <= 4:
+        return MOVE4[int(a) % 4]
+    return encode_action("walk", dir=int(a) % 8)
 
 LR = 0.2
 GAMMA = 0.95
@@ -92,7 +160,7 @@ def bfs_to(grid: np.ndarray, start: tuple[int, int], target: tuple[int, int]):
         if (cy, cx) == (ty, tx):
             found = (cy, cx)
             break
-        for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+        for dy, dx in ((0, 1), (1, 0), (0, -1), (-1, 0), (1, 1), (1, -1), (-1, -1), (-1, 1)):
             nxt = (cy + dy, cx + dx)
             if rw(*nxt) and nxt not in parent:
                 parent[nxt] = (cy, cx)
@@ -202,14 +270,17 @@ def run_episode(env: MazeEnv, agent, mode: str, max_steps: int, rng,
             if move is None:
                 break  # nothing to explore/reach
             dx, dy = move[0] - s.leader_x, move[1] - s.leader_y
-            btn = {(-1, 0): "LEFT", (1, 0): "RIGHT", (0, -1): "UP",
-                   (0, 1): "DOWN"}.get((dx, dy))
-            if btn is None:
+            d = dir_from_delta(dx, dy)
+            if d is None:
                 break
-            a = {"UP": 0, "DOWN": 1, "LEFT": 2, "RIGHT": 3}[btn]
+            a = d if N_ACTIONS_RUNTIME > 4 else {
+                DIR_UP: 0, DIR_DOWN: 1, DIR_LEFT: 2, DIR_RIGHT: 3
+            }.get(d)
+            if a is None:
+                break
         else:  # q
             a = agent.choose(st, rng)
-        obs, r, done, info = env.step(a)
+        obs, r, done, info = env.step(_to_env_action(a))
         total_r += r
         if info["moved"]:
             last_moved_step = info["steps"]
@@ -236,7 +307,7 @@ def run_episode(env: MazeEnv, agent, mode: str, max_steps: int, rng,
                 # the leader just bumped toward it, so it faces the enemy
                 for _ in range(5):
                     env.use_move(0)
-                    obs, r, done, info = env.step(a)  # re-attempt the blocked dir
+                    obs, r, done, info = env.step(_to_env_action(a))  # re-attempt the blocked dir
                     total_r += r
                     if info["moved"] or done:
                         break
@@ -245,7 +316,7 @@ def run_episode(env: MazeEnv, agent, mode: str, max_steps: int, rng,
                 for alt in range(4):
                     if alt == a:
                         continue
-                    obs, r, done, info = env.step(alt)
+                    obs, r, done, info = env.step(_to_env_action(alt))
                     total_r += r
                     if info["moved"] or done:
                         break

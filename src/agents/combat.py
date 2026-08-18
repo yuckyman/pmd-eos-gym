@@ -12,34 +12,25 @@ from pathlib import Path
 
 import numpy as np
 
-from rl.emulator_macros import (
-    DIR_BTN,
-    MOVE_GAP,
-    MOVE_HOLD,
-    MOVE_SETTLE,
-    TURN_DIR_HOLD,
-    TURN_START_HOLD,
-    press_dir,
-    tap,
+from environment.actions import (
+    ACTION_NAMES,
+    ATTACK,
+    DIR_DOWN,
+    DIR_LEFT,
+    DIR_RIGHT,
+    DIR_UP,
+    MOVE_BASE,
+    N_ACTIONS,
+    WAIT,
+    encode_action,
 )
-
 from environment.game_state import DIR_STEP
 
-# Keep 0–11 stable with the old CombatEnv layout; A is regular attack.
-ACTIONS = (
-    "UP", "DOWN", "LEFT", "RIGHT",
-    "MOVE1", "MOVE2", "MOVE3", "MOVE4",
-    "TURN_UP", "TURN_DOWN", "TURN_LEFT", "TURN_RIGHT",
-    "A",
-    "NO_OP",
-)
-MOVE_ACTION_BASE = 4
+ACTIONS = ACTION_NAMES
+MOVE_ACTION_BASE = MOVE_BASE
 TURN_ACTION_BASE = 8
-ATTACK_ACTION = 12
-NO_OP_ACTION = 13
-N_ACTIONS = len(ACTIONS)
-TURN_ACTION_DIR = (2, 0, 3, 1)  # TURN_UP/DOWN/LEFT/RIGHT -> facing index
-# hp×enemy_hp×dx×dy×front×adj×pp_mask
+ATTACK_ACTION = ATTACK
+NO_OP_ACTION = WAIT
 COMBAT_N_STATES = 4 * 4 * 3 * 3 * 2 * 2 * 16
 
 
@@ -48,7 +39,7 @@ def target_in_front(state, enemy_xy: tuple[int, int] | None) -> bool:
     if enemy_xy is None:
         return bool(state.enemy_in_front)
     facing = getattr(state, "facing", -1)
-    if facing not in (0, 1, 2, 3):
+    if facing not in range(8):
         return bool(state.enemy_in_front)
     dx, dy = DIR_STEP[facing]
     return (state.leader_x + dx, state.leader_y + dy) == enemy_xy
@@ -61,19 +52,19 @@ def bump_toward_enemy(state, enemy_xy: tuple[int, int]) -> int | None:
     if abs(dx) + abs(dy) != 1:
         return None
     if dx == 1:
-        return 3  # RIGHT
+        return encode_action("walk", dir=DIR_RIGHT)
     if dx == -1:
-        return 2  # LEFT
+        return encode_action("walk", dir=DIR_LEFT)
     if dy == 1:
-        return 1  # DOWN
+        return encode_action("walk", dir=DIR_DOWN)
     if dy == -1:
-        return 0  # UP
+        return encode_action("walk", dir=DIR_UP)
     return None
 
 
 def legal_actions(state) -> list[int]:
     """D-pad + A + turns + noop, plus named moves that still have PP."""
-    legal = [0, 1, 2, 3, 8, 9, 10, 11, ATTACK_ACTION, NO_OP_ACTION]
+    legal = list(range(16)) + [ATTACK_ACTION, NO_OP_ACTION]
     usable = getattr(state, "move_usable", (False, False, False, False))
     for i, ok in enumerate(usable):
         if ok:
@@ -86,13 +77,46 @@ def masked_argmax(qrow: np.ndarray, legal: list[int]) -> int:
     return max(legal, key=lambda a: float(qrow[a]))
 
 
-def pp_mask(obs: np.ndarray) -> int:
-    """4-bit mask from combat obs usable flags (indices 6,9,12,15)."""
+def pp_mask(obs) -> int:
+    """4-bit mask from combat obs usable flags."""
+    if isinstance(obs, dict):
+        bits = 0
+        moves = obs["moves"]
+        for i in range(4):
+            if float(moves[i, 2]) > 0.5:
+                bits |= 1 << i
+        return bits
     bits = 0
     for i in range(4):
         if float(obs[6 + i * 3]) > 0.5:
             bits |= 1 << i
     return bits
+
+
+def combat_state_index(obs) -> int:
+    """Tabular index from a Dict gym obs (or the legacy CombatEnv vector)."""
+    if isinstance(obs, dict):
+        leader = obs["leader"]
+        h = _hp_bucket(float(leader[3]))
+        eh = _enemy_hp_bucket(float(leader[16]))
+        enemies = obs["enemies"]
+        lx, ly = float(leader[0]), float(leader[1])
+        dx = dy = 0.0
+        if float(enemies[0, 0]) > 0.5:
+            dx = float(enemies[0, 2]) - lx
+            dy = float(enemies[0, 3]) - ly
+        fr = int(float(leader[19]) > 0.5)
+        ad = int(float(leader[18]) > 0.5)
+        return ((((((h * 4 + eh) * 3 + (_sgn(dx) + 1)) * 3 + (_sgn(dy) + 1)) * 2 + fr) * 2 + ad) * 16
+                + pp_mask(obs))
+    h = _hp_bucket(float(obs[0]))
+    eh = _enemy_hp_bucket(float(obs[18]))
+    dx = _sgn(float(obs[20])) + 1
+    dy = _sgn(float(obs[21])) + 1
+    fr = int(float(obs[22]) > 0.5)
+    ad = int(float(obs[23]) > 0.5)
+    return ((((((h * 4 + eh) * 3 + dx) * 3 + dy) * 2 + fr) * 2 + ad) * 16
+            + pp_mask(obs))
 
 
 def _hp_bucket(h: float) -> int:
@@ -119,18 +143,6 @@ def _sgn(v: float) -> int:
     return int(v > 0) - int(v < 0)
 
 
-def combat_state_index(obs: np.ndarray) -> int:
-    """Tabular index from CombatEnv observation (includes 4-bit PP mask)."""
-    h = _hp_bucket(float(obs[0]))
-    eh = _enemy_hp_bucket(float(obs[18]))
-    dx = _sgn(float(obs[20])) + 1
-    dy = _sgn(float(obs[21])) + 1
-    fr = int(float(obs[22]) > 0.5)
-    ad = int(float(obs[23]) > 0.5)
-    return ((((((h * 4 + eh) * 3 + dx) * 3 + dy) * 2 + fr) * 2 + ad) * 16
-            + pp_mask(obs))
-
-
 def combat_state_index_from_state(state, enemy_xy: tuple[int, int] | None = None) -> int:
     h = _hp_bucket(float(state.hp or 0))
     eh = _enemy_hp_bucket(float(state.enemy_hp or 0))
@@ -148,31 +160,6 @@ def combat_state_index_from_state(state, enemy_xy: tuple[int, int] | None = None
     return ((((((h * 4 + eh) * 3 + dx) * 3 + dy) * 2 + fr) * 2 + ad) * 16 + bits)
 
 
-def use_named_move(emu, n: int, cursor: int, n_existing: int) -> int:
-    """X-menu move index ``n``. Returns the new cursor. No-op if n is missing."""
-    if n_existing <= 0 or n >= n_existing:
-        return cursor
-    ndowns = (n - cursor) % n_existing
-    for _ in range(2):
-        tap(emu, "X", MOVE_HOLD, MOVE_GAP)
-    for _ in range(ndowns):
-        tap(emu, "DOWN", MOVE_HOLD, MOVE_GAP)
-    for _ in range(2):
-        tap(emu, "X", MOVE_HOLD, MOVE_GAP)
-    emu.run_frames(MOVE_SETTLE)
-    return n
-
-
-def turn_to(emu, d: int) -> None:
-    g = emu.gamepad
-    g.press("START")
-    emu.run_frames(TURN_START_HOLD)
-    g.press(DIR_BTN[d])
-    emu.run_frames(TURN_DIR_HOLD)
-    g.release_all()
-
-
-# live TD — same numbers as CombatEnv so a faint in explore writes a compatible table
 TD_LR = 0.2
 TD_GAMMA = 0.95
 Q_WARM = 3  # visits on this state before greedy Q overrides the heuristic
@@ -233,7 +220,7 @@ def combat_step_reward(s, s1, action: int, enemy_still: bool) -> tuple[float, bo
     if s.hp is not None and s1.hp is not None:
         dmg_taken = max(0, int(s.hp) - int(s1.hp))
     wasted = 0.0
-    if MOVE_ACTION_BASE <= action < TURN_ACTION_BASE and dmg_dealt == 0 and enemy_still:
+    if MOVE_ACTION_BASE <= action < MOVE_ACTION_BASE + 4 and dmg_dealt == 0 and enemy_still:
         wasted = WASTED_MOVE_PENALTY
     killed = not enemy_still and int(s.enemy_hp or 0) > 0
     fainted = s1.hp is not None and s1.hp <= 0
@@ -469,9 +456,9 @@ class CombatPolicy:
                 dx = enemy_xy[0] - state.leader_x
                 dy = enemy_xy[1] - state.leader_y
                 if abs(dx) >= abs(dy) and dx != 0:
-                    return 11 if dx > 0 else 10  # TURN_RIGHT / TURN_LEFT
+                    return encode_action("turn", dir=DIR_RIGHT if dx > 0 else DIR_LEFT)
                 if dy != 0:
-                    return 9 if dy > 0 else 8  # TURN_DOWN / TURN_UP
+                    return encode_action("turn", dir=DIR_DOWN if dy > 0 else DIR_UP)
         opts = self.attack_actions(state, reader)
         pick = opts[self._rr % len(opts)]
         self._rr += 1
@@ -507,24 +494,3 @@ class CombatPolicy:
             h = self.heuristic(state, enemy_xy, reader)
             return h if h in legal else ATTACK_ACTION
         return int(masked_argmax(self.q[s_idx], legal))
-
-    def execute(self, emu, action: int, state) -> str:
-        name = ACTIONS[action] if 0 <= action < N_ACTIONS else f"?{action}"
-        usable = state.move_usable
-        n_existing = sum(1 for mid in state.move_ids if mid)
-        if action < MOVE_ACTION_BASE:
-            press_dir(emu, ACTIONS[action])
-        elif action < TURN_ACTION_BASE:
-            slot = action - MOVE_ACTION_BASE
-            if not usable[slot]:
-                return f"{name} skipped (no PP)"
-            self._cursor = use_named_move(emu, slot, self._cursor, n_existing)
-        elif action < ATTACK_ACTION:
-            turn_to(emu, TURN_ACTION_DIR[action - TURN_ACTION_BASE])
-            emu.run_frames(20)
-        elif action == ATTACK_ACTION:
-            tap(emu, "A", hold=8, gap=16)
-            emu.run_frames(MOVE_SETTLE)
-        else:
-            emu.run_frames(28)
-        return name

@@ -1,6 +1,6 @@
 # Attack / Move Mechanism — Use-Move Macros for the RL Env
 
-Empirical notes for the `ReachStairsEnv` attack actions (PMD Explorers of Sky, US,
+Empirical notes for named-move macros in PMD Explorers of Sky (US,
 headless melonDS via `src/emulator/`). All addresses are NA/US runtime RAM addresses
 (`MAIN_RAM_BASE = 0x02000000`), cross-checked against `pmdsky-debug`
 (`/tmp/pmdsky-debug`, re-clone with `git clone --depth 1 https://github.com/UsernameFodder/pmdsky-debug`).
@@ -181,7 +181,7 @@ the leader's accuracy is not 100%): ~half of the uses missed even when aligned.
 - **MOVE4** verified only as a no-op for a 3-move leader. Not tested with a leader that
   actually has 4 moves (the `mod n_existing` logic should handle it, but unproven).
 - **0-PP moves**: `move_usable` is `f_exists ∧ pp>0`. `legal_actions` drops those
-  slots; `DungeonEnv.use_move` and `CombatPolicy.execute` no-op instead of opening
+  slots; `PmdEnv.step(MOVE_i)` on a masked slot no-ops instead of opening
   the X-menu. Regular attack is `A` / bump, not MOVE1.
 - **Leer (224)** is a status move: it decrements PP but deals no damage by design.
 - **Enemy HP timing**: damage resolves over ~60+ frames; reads within the first few
@@ -210,8 +210,8 @@ python3 dev/verify_attack_move.py
 python3 dev/exp_dpad_spot.py
 python3 dev/exp_relative_cursor3.py
 
-# env-level check: reset → MOVE1..MOVE4 → movement (all 8 actions)
-python3 -c "import sys; sys.path.insert(0,'src'); from rl.env import ReachStairsEnv; e=ReachStairsEnv(state_path='tests/scr/exp_0300.state', rom_path='roms/pmdsky.us.nds', core_path='dev/core-macos/melondsds_libretro.dylib'); o=e.reset(); [e.step(a) for a in (4,5,6,7,0)]; e.close()"
+# env-level check: reset → MOVE1 → walk (PmdEnv Discrete 34)
+python3 -c "import sys; sys.path.insert(0,'src'); from environment.pmd_env import PmdEnv; from environment.actions import encode_action, MOVE_BASE; e=PmdEnv(state_path='tests/scr/exp_0300.state'); e.reset(); e.step(MOVE_BASE); e.step(encode_action('walk', dir=2)); e.close()"
 ```
 
 Note: scripts use the local macOS core `dev/core-macos/melondsds_libretro.dylib`;

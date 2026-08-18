@@ -30,6 +30,7 @@ from agents.combat import (
     target_in_front,
     tiebreak_tile,
 )
+from environment.actions import DIR_DOWN, DIR_RIGHT, encode_action
 from environment.game_state import (
     CATEGORY_PHYSICAL,
     CATEGORY_STATUS,
@@ -48,7 +49,7 @@ def _state(**kw) -> DungeonState:
         enemy_hp=8,
         leader_x=10,
         leader_y=10,
-        facing=1,
+        facing=DIR_RIGHT,
         enemy_adjacent=True,
         enemy_in_front=True,
         move_ids=(1, 2, 3, 0),
@@ -100,9 +101,9 @@ def test_heuristic_cycles_attacks_when_facing() -> None:
 
 def test_heuristic_bumps_adjacent_not_turn() -> None:
     p = CombatPolicy(None)
-    s = _state(enemy_in_front=False, leader_x=10, leader_y=10, facing=2)
-    assert p.heuristic(s, (11, 10), None) == 3  # RIGHT into east foe
-    assert p.heuristic(s, (10, 11), None) == 1  # DOWN
+    s = _state(enemy_in_front=False, leader_x=10, leader_y=10, facing=4)  # UP
+    assert p.heuristic(s, (11, 10), None) == encode_action("walk", dir=DIR_RIGHT)
+    assert p.heuristic(s, (10, 11), None) == encode_action("walk", dir=DIR_DOWN)
 
 
 def test_target_in_front_uses_facing_not_nearest_flag() -> None:
@@ -110,7 +111,7 @@ def test_target_in_front_uses_facing_not_nearest_flag() -> None:
         enemy_in_front=False,
         leader_x=10,
         leader_y=10,
-        facing=1,
+        facing=DIR_RIGHT,
     )
     assert target_in_front(s, (11, 10))
     p = CombatPolicy(None)
@@ -125,12 +126,12 @@ def test_act_bumps_when_surrounded() -> None:
         enemy_adjacent=True,
         leader_x=10,
         leader_y=10,
-        facing=2,
+        facing=4,  # UP, foe is east
     )
     idx = combat_state_index_from_state(s, (11, 10))
-    q[idx, 11] = 100.0  # Q wants TURN_RIGHT
+    q[idx, encode_action("turn", dir=DIR_RIGHT)] = 100.0  # Q wants TURN_RIGHT
     q[idx, ATTACK_ACTION] = 1.0
-    assert p.act(s, idx, (11, 10)) == 3  # bump, not spin
+    assert p.act(s, idx, (11, 10)) == encode_action("walk", dir=DIR_RIGHT)
 
 
 def test_heuristic_skips_status_without_reader_uses_all_usable() -> None:

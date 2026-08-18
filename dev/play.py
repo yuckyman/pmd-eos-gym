@@ -31,7 +31,7 @@ sys.path.insert(0, str(HERE))
 from battery_save import default_src_sav, prepare_srm
 from emulator import Emulator, SdlView, ViewClosed
 from environment.game_state import GameStateReader
-from rl.emulator_macros import (
+from environment.actuators import (
     POST_LOAD_FRAMES,
     frame_summary,
     load_state_file,

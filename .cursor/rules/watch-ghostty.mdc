@@ -1,0 +1,66 @@
+---
+description: Watch the emulator in an SDL window. Kitty/herdr are opt-in.
+alwaysApply: true
+---
+
+# Watch tests — SDL window
+
+Default watch path is an **OS window** (`SdlView`): blit the libretro
+software framebuffer through system SDL2 (Metal on macOS, GLES/KMSDRM on a
+Pi). No kitty, no pty, no Ghostty spawn.
+
+The agent stays headless until you attach a view. Training without `--render`
+does not open a window.
+
+**Explore (window opens in this process):**
+
+```
+PYTHONPATH=src python3 -m run_explore
+PYTHONPATH=src python3 -m run_explore tests/scr/play_1786981745.state
+PYTHONPATH=src python3 -m run_explore tests/scr/play_1786981745.state --learning-window
+# ad nauseam — keep climbing, no step cap:
+PYTHONPATH=src python3 -u -m run_explore tests/scr/play_1786981745.state \
+  --until-floor 0 --max-steps 0 --speed 2 --learning-window
+```
+
+`--learning-window` opens a second SDL window with live frontier weights and
+the active combat Q row.
+
+**Training / RL monitoring:**
+
+```
+PYTHONPATH=src python3 -m run_train --task combat --render
+```
+
+Kitty / herdr opt-in:
+
+```
+PYTHONPATH=src:dev python3 -m run_explore --engine ghostty
+PYTHONPATH=src:dev python3 -m run_train --task combat --render --engine herdr --pane wE:p21
+```
+
+Headless:
+
+```
+PYTHONPATH=src python3 -m run_explore --engine none
+```
+
+**Manual play:**
+
+```
+PYTHONPATH=src python3 dev/play.py --battery --boot 1800
+```
+
+Keys are in the SDL window (arrows, z=A, x=B, q=quit).
+
+**Pi / Debian:** `sudo apt install libsdl2-2.0-0`  
+**macOS:** `brew install sdl2` (conda libSDL2 also works)
+
+Optional log tail (no emulator lock):
+
+```
+PYTHONPATH=src:dev python3 dev/pmd_watch.py --follow tests/rl/explore.log
+```
+
+Do not start a second emulator-driving process (lock conflict).
+`PMD_LIVE_VIEW` / `--live-view` were removed.

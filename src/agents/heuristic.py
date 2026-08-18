@@ -23,7 +23,10 @@ REV = 2
 VISITED = 3
 HAS_ENEMY = 6
 HAS_ALLY = 7
-_DIRS = ((0, 1), (0, -1), (1, 0), (-1, 0))  # (dy, dx) = R L D U
+_DIRS = (
+    (0, 1), (1, 0), (0, -1), (-1, 0),
+    (1, 1), (1, -1), (-1, -1), (-1, 1),
+)  # 8-connected; cardinals first so equal-length BFS stays on-axis
 # after this many bumps a dest is treated as a wall for the rest of the episode
 GIVE_UP = 2
 
@@ -327,7 +330,7 @@ class FrontierExplorer:
                 heading,
                 float(not reverse),
                 float(unvisited),
-                dark / 4.0,
+                dark / 8.0,
                 -float(fails),
             ),
             dtype=np.float64,
