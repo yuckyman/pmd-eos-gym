@@ -6,12 +6,15 @@ so the RL agent does NOT need pixels (CNN-free = trainable on $30 hardware).
 Verified NA/US addresses (cross-checked against pmdsky-debug, /tmp/pmdsky-debug):
     DUNGEON_PTR                       @ 0x2353538  (overlay29; NULL outside dungeons)
     dungeon.stepped_on_stairs         @ DUNGEON+0x5 (true when leader steps on stairs)
-    dungeon.current_active_entity     @ DUNGEON+0xC4 (entity*; the leader while exploring)
+    dungeon.current_active_entity     @ DUNGEON+0xC4 (whoever is acting — NOT always leader)
+    monster.is_team_leader            @ monster+0x7  (scan active_monster_ptrs for moves/pos)
     entity.pos                        @ entity+0x4   (struct position: s16 x, s16 y)
     dungeon.gen_info                  @ DUNGEON+0x40C4
       gen_info.stairs_pos             @ gen_info+0x8C20 (struct position)
     dungeon.leader_hunger_message_tracker @ DUNGEON+0x799 (0-9; hunger warnings)
     dungeon.end_floor_flag            @ DUNGEON+0x6
+    DUNGEON_DIALOGUE_INFO_PTR         @ 0x2382800 (level-up / portrait / yes-no)
+    MESSAGE_LOG_INFO                  @ 0x23537CC (alert-box loading_status)
 
 NOT YET READABLE (struct monster is a separate table from struct entity; offset
 chain needs empirical validation with a dungeon savestate): leader belly
@@ -31,6 +34,8 @@ DUNGEON_PTR_ADDR = 0x2353538
 STAIRS_FLOOR_CLEAR_POS = 0x8C20  # offset of stairs_pos inside dungeon_generation_info
 GEN_INFO_OFF = 0x40C4
 HUNGER_TRACKER_OFF = 0x799
+DUNGEON_ID_OFF = 0x748  # dungeon.id (Destiny Tower = 104)
+FLOOR_OFF = 0x749  # dungeon.floor (1-based)
 TILE_PTRS_OFF = 0xD2E4  # struct tile* tile_ptrs[32][56] inside dungeon
 TILE_ROWS = 32
 TILE_COLS = 56
@@ -44,6 +49,7 @@ FACING_ANIM_TO_DIR = {0: 0, 2: 1, 4: 2, 6: 3}  # anim id -> dir index (DOWN, RIG
 DIR_STEP = ((0, 1), (1, 0), (0, -1), (-1, 0))  # tile offset per dir index
 ACTIVE_MONSTER_PTRS_OFF = 0x50  # entity_table_hdr.active_monster_ptrs[20]
 MONSTER_IS_NOT_TEAM_OFF = 0x6  # monster.is_not_team_member (enemies + allied NPCs)
+MONSTER_IS_TEAM_LEADER_OFF = 0x7  # monster.is_team_leader
 MONSTER_HP_OFF = 0x10  # monster.hp (current HP)
 MONSTER_IS_ALLY_OFF = 0x8  # monster.is_ally (allied NPC that isn't on the team)
 # entity table offsets inside dungeon
@@ -57,6 +63,27 @@ MONEY_CARRIED_ADDR = 0x22A4BB8
 BAG_ITEMS_ADDR = 0x22A3824  # struct item[50], 6 bytes each, f_exists = flags bit0
 BAG_SLOTS = 50
 ITEM_STRUCT_SIZE = 6
+# dungeon dialogue / portrait windows (level-up, "HP rose by 1", yes/no)
+DUNGEON_DIALOGUE_INFO_PTR_ADDR = 0x2382800
+DIALOGUE_WINDOW_ID_OFF = 0x10
+MENU_WINDOW_ID_OFF = 0x11
+PORTRAIT_WINDOW_ID_OFF = 0x12
+MESSAGE_LOG_INFO_ADDR = 0x23537CC
+ALERT_BOX_PTR_OFF = 0x4
+ALERT_LOADING_STATUS_OFF = 0xC98
+ALERT_FRAMES_OFF = 0xC90
+# waza_p.bin table in RAM (struct move_data[559], 26 bytes each)
+MOVE_DATA_TABLE_ADDR = 0x22113CC
+MOVE_DATA_TABLE_PTR_ADDR = 0x20AF6E4  # runtime ptr; prefer this over the static table
+MOVE_DATA_SIZE = 26
+MOVE_DATA_N = 559
+CATEGORY_PHYSICAL = 0
+CATEGORY_SPECIAL = 1
+CATEGORY_STATUS = 2
+TARGET_ENEMIES = 0
+TARGET_ALL = 2
+TARGET_ENEMIES_AFTER_CHARGING = 4
+TARGET_ALL_EXCEPT_USER = 5
 
 TERRAIN_WALL = 0
 TERRAIN_NORMAL = 1
@@ -120,6 +147,8 @@ class DungeonState:
     item_adjacent: bool = False
     item_in_front: bool = False
     item_on_tile: bool = False  # leader standing on the item tile
+    dungeon_id: int = 0
+    floor: int = 0  # 1-based dungeon floor (Destiny Tower F1 → 1)
 
     def vector(self) -> np.ndarray:
         """Compact float vector for tabular/linear RL (no pixels)."""
@@ -168,6 +197,98 @@ class GameStateReader:
     def __init__(self, memory: MemoryReader) -> None:
         self._m = memory
         self._last: DungeonState | None = None
+        self._ui_idle: tuple[int, int, int] | None = None
+
+    def dialogue_ids(self) -> tuple[int, int, int] | None:
+        """(dialogue, menu, portrait) window ids, or None if the ptr is missing."""
+        info = self._m.ptr(DUNGEON_DIALOGUE_INFO_PTR_ADDR)
+        if not info:
+            return None
+        dlg = self._m.s8(info + DIALOGUE_WINDOW_ID_OFF)
+        menu = self._m.s8(info + MENU_WINDOW_ID_OFF)
+        port = self._m.s8(info + PORTRAIT_WINDOW_ID_OFF)
+        return (
+            -1 if dlg is None else dlg,
+            -1 if menu is None else menu,
+            -1 if port is None else port,
+        )
+
+    def note_ui_idle(self) -> None:
+        """Snapshot dungeon UI while no textbox is up (call after load)."""
+        self._ui_idle = self.dialogue_ids()
+
+    def dialogue_open(self) -> bool:
+        """True when a dungeon text/menu window is holding input.
+
+        Compared against the idle snapshot so a persistent slot 0 (minimap)
+        is not treated as a textbox. Window ids are -1 when unused.
+        """
+        ids = self.dialogue_ids()
+        if ids is None:
+            return False
+        if self._ui_idle is not None and ids == self._ui_idle:
+            return False
+        return any(i >= 0 for i in ids)
+
+    def alert_busy(self) -> bool:
+        """Dungeon log popup still scrolling / counting down (no A needed)."""
+        ab = self._m.ptr(MESSAGE_LOG_INFO_ADDR + ALERT_BOX_PTR_OFF)
+        if not ab:
+            return False
+        status = self._m.u32(ab + ALERT_LOADING_STATUS_OFF) or 0
+        frames = self._m.s16(ab + ALERT_FRAMES_OFF) or 0
+        return status in (1, 2) or frames > 0
+
+    def _team_leader_entity(self) -> int | None:
+        """True leader, never current_active_entity (that's whoever is acting)."""
+        dp = self._m.ptr(DUNGEON_PTR_ADDR)
+        if not dp:
+            return None
+        et = dp + ENTITY_TABLE_OFF
+        for i in range(20):
+            p = self._m.ptr(et + ACTIVE_MONSTER_PTRS_OFF + i * 4)
+            if not p:
+                continue
+            info = self._m.ptr(p + ENTITY_INFO_OFF)
+            if info and (self._m.u8(info + MONSTER_IS_TEAM_LEADER_OFF) or 0):
+                return p
+        cand = self._m.ptr(dp + 0xC4)
+        if not cand:
+            return None
+        info = self._m.ptr(cand + ENTITY_INFO_OFF)
+        if info and (self._m.u8(info + MONSTER_IS_TEAM_LEADER_OFF) or 0):
+            return cand
+        return None
+
+    def move_data(self, mid: int) -> tuple[int, int, int, int] | None:
+        """(base_power, category, target, range) from MOVE_DATA_TABLE, or None."""
+        if mid <= 0 or mid >= MOVE_DATA_N:
+            return None
+        table = self._m.ptr(MOVE_DATA_TABLE_PTR_ADDR) or MOVE_DATA_TABLE_ADDR
+        base = table + mid * MOVE_DATA_SIZE
+        power = self._m.u16(base)
+        cat = self._m.u8(base + 3)
+        packed = self._m.u8(base + 4)
+        if power is None or cat is None or packed is None:
+            return None
+        return (power, cat, packed & 0xF, (packed >> 4) & 0xF)
+
+    def is_attack_move(self, mid: int) -> bool:
+        """Damaging move that can hit an enemy (not Leer / self-buff / etc.)."""
+        d = self.move_data(mid)
+        if d is None:
+            return False
+        power, cat, target, _rng = d
+        if cat not in (CATEGORY_PHYSICAL, CATEGORY_SPECIAL):
+            return False
+        if power <= 0:
+            return False
+        return target in (
+            TARGET_ENEMIES,
+            TARGET_ALL,
+            TARGET_ENEMIES_AFTER_CHARGING,
+            TARGET_ALL_EXCEPT_USER,
+        )
 
     def leader_moves(self) -> list[tuple[int, int, bool]] | None:
         """The leader's four moves as (move_id, current_pp, usable) tuples,
@@ -179,7 +300,7 @@ class GameStateReader:
         dp = self._m.ptr(DUNGEON_PTR_ADDR)
         if not dp:
             return None
-        leader = self._m.ptr(dp + 0xC4)
+        leader = self._team_leader_entity()
         if not leader:
             return None
         info = self._m.ptr(leader + ENTITY_INFO_OFF)
@@ -264,8 +385,13 @@ class GameStateReader:
     def map_grid(self) -> np.ndarray:
         """The floor's tile grid: (32, 56, 8) float32 channels =
         [terrain(0..3), stairs, revealed, visited, has_item, has_trap,
-        has_enemy, has_ally]. Tiles the leader hasn't seen are zeros (unknown).
-        This is the agent's world model (the in-game map, RAM-backed).
+        has_enemy, has_ally].
+
+        Stairs (ch1) are 0 unless the tile is revealed — the minimap blue
+        square, not ``gen_info.stairs_pos``. Items/traps/monsters also require
+        revealed. Terrain is still written for unrevealed tiles (generation
+        already happened in RAM); frontier uses that to know which dark
+        neighbors are walkable.
         """
         g = np.zeros((TILE_ROWS, TILE_COLS, 8), dtype=np.float32)
         dp = self._m.ptr(DUNGEON_PTR_ADDR)
@@ -279,6 +405,8 @@ class GameStateReader:
             if t := _entity_tile(self._m, p):
                 traps.add(t)
         # active monsters (20) -> enemies vs allies (monster.info.is_not_team_member)
+        # Leader is NOT an ally occupancy — that made standing on a fog-edge
+        # look blocked, so the explorer never stepped into the dark.
         enemies: set = set()
         allies: set = set()
         for i in range(20):
@@ -286,7 +414,11 @@ class GameStateReader:
             if not p:
                 continue
             info = self._m.ptr(p + 0xB4)
-            enemy = bool(self._m.u8(info + 0x6) if info else 0)  # is_not_team_member
+            if not info:
+                continue
+            if self._m.u8(info + MONSTER_IS_TEAM_LEADER_OFF) or 0:
+                continue
+            enemy = bool(self._m.u8(info + 0x6) or 0)  # is_not_team_member
             if t := _entity_tile(self._m, p):
                 (enemies if enemy else allies).add(t)
         for y in range(TILE_ROWS):
@@ -298,7 +430,8 @@ class GameStateReader:
                 vis = self._m.u16(tp + 0x2) or 0
                 revealed = bool(vis & 1)
                 g[y, x, 0] = tflags & 0x3
-                g[y, x, 1] = (tflags >> 9) & 1  # f_stairs
+                # Human-legal stairs: only once the minimap has the tile.
+                g[y, x, 1] = ((tflags >> 9) & 1) if revealed else 0
                 g[y, x, 2] = float(revealed)
                 g[y, x, 3] = float(bool(vis & 2))  # f_visited
                 if revealed:
@@ -321,28 +454,7 @@ class GameStateReader:
             self._last = s
             return s
 
-        # leader entity. current_active_entity (dp+0xC4) is unreliable here:
-        # it is null between actions, points at ANOTHER monster during attack
-        # animations, and can be the PARTNER taking its turn (the partner swaps
-        # places with the leader in this game). The active-monster table always
-        # carries the true team-leader entity, so scan it first and fall back
-        # to current_active_entity (validated) only if the scan fails.
-        leader = None
-        et = dp + ENTITY_TABLE_OFF
-        for i in range(20):
-            p = self._m.ptr(et + ACTIVE_MONSTER_PTRS_OFF + i * 4)
-            if not p:
-                continue
-            info = self._m.ptr(p + ENTITY_INFO_OFF)
-            if info and (self._m.u8(info + 0x7) or 0):  # is_team_leader
-                leader = p
-                break
-        if leader is None:
-            cand = self._m.ptr(dp + 0xC4)
-            if cand:
-                _info = self._m.ptr(cand + ENTITY_INFO_OFF)
-                if _info and (self._m.u8(_info + 0x7) or 0):
-                    leader = cand
+        leader = self._team_leader_entity()
         if leader:
             lx = self._m.s16(leader + 0x4)
             ly = self._m.s16(leader + 0x6)
@@ -390,6 +502,8 @@ class GameStateReader:
 
         s.stepped_on_stairs = bool(self._m.u8(dp + 0x5) or 0)
         s.end_floor = bool(self._m.u8(dp + 0x6) or 0)
+        s.dungeon_id = self._m.u8(dp + DUNGEON_ID_OFF) or 0
+        s.floor = self._m.u8(dp + FLOOR_OFF) or 0
         s.hunger_tracker = self._m.u8(dp + HUNGER_TRACKER_OFF) or 0
         s.money = self._m.u32(MONEY_CARRIED_ADDR) or 0
         s.bag_count = self.bag_count()

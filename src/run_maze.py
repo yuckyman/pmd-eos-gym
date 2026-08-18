@@ -35,7 +35,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from agents.heuristic import FrontierExplorer  # noqa: E402
+from agents.heuristic import FrontierExplorer, revealed_stairs_xy  # noqa: E402
 from rl.env_maze import ACTIONS, MazeEnv  # noqa: E402
 from rl.linear_q import TileCodedQ  # noqa: E402
 
@@ -62,7 +62,7 @@ EPS_DECAY = 0.99
 
 
 def _log(line: str, fh) -> None:
-    print(line, flush=True)
+    print(line, flush=True, file=sys.stderr)
     fh.write(line + "\n")
     fh.flush()
 
@@ -110,14 +110,14 @@ def build_state(grid: np.ndarray, s, explored_frac: float) -> int:
     cx = min(s.leader_x // (GRID_W // CELL_X), CELL_X - 1)
     cy = min(s.leader_y // (GRID_H // CELL_Y), CELL_Y - 1)
     cell = cy * CELL_X + cx
-    sx, sy = s.stairs_x, s.stairs_y
-    stairs_rev = 0
-    if 0 <= sx < GRID_W and 0 <= sy < GRID_H:
-        stairs_rev = int(grid[sy, sx, 2])
-    if stairs_rev:
+    stair = revealed_stairs_xy(grid)
+    if stair is not None:
+        stairs_rev = 1
+        sx, sy = stair
         dx = int(np.clip(np.round((sx - s.leader_x) / 4.0), -2, 2)) + 2
         dy = int(np.clip(np.round((sy - s.leader_y) / 4.0), -2, 2)) + 2
     else:
+        stairs_rev = 0
         dx = dy = DX_BUCKETS // 2  # unknown direction
     frac = min(int(explored_frac * FRAC_BUCKETS), FRAC_BUCKETS - 1)
     return ((((cell * 2 + stairs_rev) * DX_BUCKETS + dx) * DX_BUCKETS + dy)
@@ -134,11 +134,11 @@ class _FS:
 
 
 def observed_features(env, grid: np.ndarray, s, CELL=4) -> _FS:
-    """Build tile-coded feature-state from the fog grid + DungeonState."""
-    sx, sy = s.stairs_x, s.stairs_y
-    revealed = bool(0 <= sx < grid.shape[1] and 0 <= sy < grid.shape[0]
-                    and grid[sy, sx, 2])
+    """Build tile-coded feature-state from the fog grid (no hidden stairs_pos)."""
+    stair = revealed_stairs_xy(grid)
+    revealed = stair is not None
     if revealed:
+        sx, sy = stair
         dx = int(np.clip(round((sx - s.leader_x) / CELL), -28, 28))
         dy = int(np.clip(round((sy - s.leader_y) / CELL), -16, 16))
     else:
@@ -191,16 +191,14 @@ def run_episode(env: MazeEnv, agent, mode: str, max_steps: int, rng,
             a = int(rng.integers(N_ACTIONS_RUNTIME))  # random over the active action space
         elif mode == "frontier":
             move = explorer.next_move(grid, (s.leader_x, s.leader_y))
-            # stall fallback: if the map-only frontier stalls (blocked corridor
-            # by an enemy), head straight to the revealed stairs
-            sx, sy = s.stairs_x, s.stairs_y
-            stairs_rev = bool(grid[sy, sx, 2]) if (0 <= sx < cols and 0 <= sy < rows) else False
+            # stall fallback: corridor enemy can freeze map-only BFS; retry
+            # toward the *revealed* stairs square (not hidden stairs_pos).
+            stair = revealed_stairs_xy(grid)
             stall = (info["steps"] - last_moved_step) > 15
-            if move is None or (stairs_rev and stall):
-                if stairs_rev:
-                    step_to = bfs_to(grid, (s.leader_x, s.leader_y), (sx, sy))
-                    if step_to is not None:
-                        move = step_to
+            if (move is None or stall) and stair is not None:
+                step_to = bfs_to(grid, (s.leader_x, s.leader_y), stair)
+                if step_to is not None:
+                    move = step_to
             if move is None:
                 break  # nothing to explore/reach
             dx, dy = move[0] - s.leader_x, move[1] - s.leader_y
@@ -309,21 +307,48 @@ def main() -> int:
     ap.add_argument("--eval-eps", type=int, default=3,
                     help="eval episodes (random uses more)")
     ap.add_argument("--render", action="store_true",
-                    help="stream frames to a herdr pane during training")
-    ap.add_argument("--pane", default=None, help="herdr pane id for --render")
+                    help="open an SDL window (default) or terminal video with --engine ghostty|herdr")
+    ap.add_argument(
+        "--engine",
+        choices=["auto", "sdl", "ghostty", "herdr"],
+        default="auto",
+        help="watch backend: auto/sdl = OS window; ghostty/herdr = terminal",
+    )
+    ap.add_argument("--pane", default=None, help="herdr pane id (only with --engine herdr)")
     ap.add_argument("--actions", choices=["full", "movement"], default="movement",
                     help="movement = 4 directions only (no MOVE menu actions)")
     ap.add_argument("--learner", choices=["tabular", "linear"], default="linear",
                     help="Q learner: linear (tile-coded, generalizes) or tabular (baseline)")
     args = ap.parse_args()
 
+    from emulator import SdlView, ViewClosed
     from rl.lock import acquire as _acq, release as _rel
+    from rl.render import (
+        RenderMode,
+        detach_stderr_from_tty,
+        make_stream_renderer,
+        maybe_spawn_ghostty_for_render,
+    )
+
+    engine = "sdl" if args.engine == "auto" else args.engine
+    if args.render and maybe_spawn_ghostty_for_render(
+        sys.argv[1:], engine, module="run_maze", title="pmd-maze",
+    ):
+        return 0
+
+    term_video = args.render and engine in ("ghostty", "herdr")
+    if term_video:
+        detach_stderr_from_tty(LOG_PATH)
+
     _acq()  # one-at-a-time: refuse if another RL process runs
     renderer = None
-    if args.render:
-        from rl.render import RenderMode, Renderer
-        renderer = Renderer(mode=RenderMode.BARE, pane=args.pane)
-        print(f"[run_maze] rendering to pane {args.pane}", flush=True)
+    view = None
+    if term_video:
+        renderer = make_stream_renderer(
+            RenderMode.BARE, pane=args.pane, engine=engine,
+        )
+    elif args.render:
+        view = SdlView.open("pmd-maze")
 
     fh = open(LOG_PATH, "a")
     _log(f"\n===== maze generalization run {time.strftime('%Y-%m-%d %H:%M:%S')} =====", fh)
@@ -335,8 +360,13 @@ def main() -> int:
     N_ACTIONS_RUNTIME = n_actions
 
     def make_env(state_path: str, max_steps: int | None = None) -> MazeEnv:
-        return MazeEnv(state_path=state_path, rom_path=ROM, core_path=CORE,
-                       max_steps=max_steps or args.max_steps, actions=args.actions)
+        env = MazeEnv(state_path=state_path, rom_path=ROM, core_path=CORE,
+                      max_steps=max_steps or args.max_steps, actions=args.actions)
+        if renderer is not None:
+            env.set_stream_renderer(renderer)
+        if view is not None:
+            env.set_view(view)
+        return env
 
     # ---- baselines ----------------------------------------------------
     _log("\n-- baselines (per floor) --", fh)
@@ -427,6 +457,8 @@ def main() -> int:
              f"n_eps={n}", fh)
     if renderer is not None:
         renderer.close()
+    if view is not None:
+        view.close()
     _rel()
     fh.close()
     return 0

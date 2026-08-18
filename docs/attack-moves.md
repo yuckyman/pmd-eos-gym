@@ -180,8 +180,9 @@ the leader's accuracy is not 100%): ~half of the uses missed even when aligned.
 
 - **MOVE4** verified only as a no-op for a 3-move leader. Not tested with a leader that
   actually has 4 moves (the `mod n_existing` logic should handle it, but unproven).
-- **0-PP moves**: the game presumably refuses the use (beep). The cursor position after
-  a refused use is unverified — we assume it stays on the selected move.
+- **0-PP moves**: `move_usable` is `f_exists ∧ pp>0`. `legal_actions` drops those
+  slots; `DungeonEnv.use_move` and `CombatPolicy.execute` no-op instead of opening
+  the X-menu. Regular attack is `A` / bump, not MOVE1.
 - **Leer (224)** is a status move: it decrements PP but deals no damage by design.
 - **Enemy HP timing**: damage resolves over ~60+ frames; reads within the first few
   frames after the 4th X can show no change yet.

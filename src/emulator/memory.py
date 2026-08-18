@@ -54,6 +54,9 @@ class MemoryReader:
     def u32(self, addr: int) -> int | None:
         return None if (b := self.read(addr, 4)) is None else struct.unpack("<I", b)[0]
 
+    def s8(self, addr: int) -> int | None:
+        return None if (b := self.read(addr, 1)) is None else struct.unpack("<b", b)[0]
+
     def s16(self, addr: int) -> int | None:
         return None if (b := self.read(addr, 2)) is None else struct.unpack("<h", b)[0]
 

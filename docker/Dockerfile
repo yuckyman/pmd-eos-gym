@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-venv \
         libopengl0 \
         libpcap0.8 \
+        libsdl2-2.0-0 \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 

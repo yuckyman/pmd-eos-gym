@@ -1,8 +1,8 @@
 """Minimal kitty graphics protocol implementation (pure Python, no deps).
 
-Implements just enough of https://sw.kovidgoyal.net/kitty/graphics-protocol.html
-for live video: support query, chunked PNG transmit+display (a=T, f=100), and
-deleting all images (a=d) between frames to avoid placement pile-up.
+Implements enough of https://sw.kovidgoyal.net/kitty/graphics-protocol.html
+for live video: support query, RGB (f=24) and PNG (f=100) transmit+display,
+and deleting images (a=d) between frames.
 """
 
 from __future__ import annotations
@@ -73,23 +73,111 @@ def _b64_chunks(data: bytes) -> list[str]:
     return [enc[i : i + _CHUNK].decode() for i in range(0, len(enc), _CHUNK)] or [""]
 
 
-def png_escape(png: bytes, image_id: int | None = None) -> str:
+def _chunked_escape(head: str, data: bytes) -> str:
+    """Kitty graphics: last chunk has m=0 *and* leftover payload (never empty m=0)."""
+    chunks = _b64_chunks(data)
+    parts: list[str] = []
+    last = len(chunks) - 1
+    for i, chunk in enumerate(chunks):
+        more = i < last
+        if i == 0:
+            m = ",m=1" if more else ""
+            parts.append(f"{_G_START}{head}{m};{chunk}{_G_END}")
+        else:
+            parts.append(f"{_G_START}m={1 if more else 0};{chunk}{_G_END}")
+    return "".join(parts)
+
+
+def png_escape(
+    png: bytes,
+    image_id: int | None = None,
+    placement_id: int | None = None,
+    columns: int | None = None,
+    rows: int | None = None,
+    cursor_override: bool = True,
+    quiet: bool = True,
+) -> str:
     """Return the full escape text that transmits+displays a PNG (no write).
 
     The caller composes this into a single write() alongside other escapes so
     the terminal can never repaint between the pieces of one frame.
+
+    C=1 (cursor_override): do NOT move the cursor after displaying the image.
+    Without it the terminal advances the cursor past the image and scrolls,
+    carrying the placement off-screen — the frame vanishes right after it
+    paints (ghostty: display() -> cursor_movement.after -> terminal.index()).
+
+    q=2 (quiet=errors only): kitty's quietness key is inverted from intuition.
+    q=0 = *always* ack (that's the default — we used this by mistake and
+    Ghostty injected ``Gi=1;OK`` every frame; with echo on those lines
+    scroll the placement off-screen). q=1 = never ack. q=2 = ack on error
+    only. Streaming must use 1 or 2.
+
+    Re-transmitting the SAME image_id replaces the image data and its
+    placement in place — the flicker-free streaming pattern (ghostty keeps
+    repeated redraws bounded at one placement, verified in their tests).
     """
-    id_part = f",i={image_id}" if image_id is not None else ""
-    parts: list[str] = []
-    first = True
-    for chunk in _b64_chunks(png):
-        if first:
-            parts.append(f"{_G_START}a=T{id_part},f=100,m=1;{chunk}{_G_END}")
-            first = False
-        else:
-            parts.append(f"{_G_START}m=1;{chunk}{_G_END}")
-    parts.append(f"{_G_START}m=0;{_G_END}")
-    return "".join(parts)
+    opts = ["a=T"]
+    if image_id is not None:
+        opts.append(f"i={image_id}")
+    if placement_id is not None:
+        opts.append(f"p={placement_id}")
+    if columns is not None and rows is not None:
+        opts.append(f"c={columns},r={rows}")
+    if cursor_override:
+        opts.append("C=1")
+    if quiet:
+        opts.append("q=2")
+    opts.append("f=100")
+    head = ",".join(opts)
+    return _chunked_escape(head, png)
+
+
+def rgb_escape(
+    rgb: bytes,
+    width: int,
+    height: int,
+    image_id: int | None = None,
+    placement_id: int | None = None,
+    columns: int | None = None,
+    rows: int | None = None,
+    cursor_override: bool = True,
+    quiet: bool = True,
+) -> str:
+    """Return escape text for raw 24-bit RGB transmit+display (f=24)."""
+    opts = ["a=T", "f=24", f"s={width}", f"v={height}"]
+    if image_id is not None:
+        opts.append(f"i={image_id}")
+    if placement_id is not None:
+        opts.append(f"p={placement_id}")
+    if columns is not None and rows is not None:
+        opts.append(f"c={columns},r={rows}")
+    if cursor_override:
+        opts.append("C=1")
+    if quiet:
+        opts.append("q=2")
+    head = ",".join(opts)
+    return _chunked_escape(head, rgb)
+
+
+def transmit_rgb(
+    rgb: bytes,
+    width: int,
+    height: int,
+    image_id: int | None = None,
+    placement_id: int | None = None,
+    columns: int | None = None,
+    rows: int | None = None,
+    cursor_override: bool = True,
+    quiet: bool = True,
+) -> None:
+    """Transmit raw RGB bytes and display at the current cursor position."""
+    _write(
+        rgb_escape(
+            rgb, width, height, image_id, placement_id, columns, rows,
+            cursor_override, quiet,
+        )
+    )
 
 
 def delete_escape(image_id: int | None = None) -> str:
@@ -98,9 +186,18 @@ def delete_escape(image_id: int | None = None) -> str:
     return f"{_G_START}a=d{id_part}{_G_END}"
 
 
-def transmit_png(png: bytes, image_id: int | None = None) -> None:
+def transmit_png(
+    png: bytes,
+    image_id: int | None = None,
+    placement_id: int | None = None,
+    columns: int | None = None,
+    rows: int | None = None,
+    cursor_override: bool = True,
+    quiet: bool = True,
+) -> None:
     """Transmit a PNG and display it at the current cursor position."""
-    _write(png_escape(png, image_id))
+    _write(png_escape(png, image_id, placement_id, columns, rows,
+                      cursor_override, quiet))
 
 
 def delete_id(image_id: int) -> None:
@@ -119,6 +216,98 @@ def hide_cursor() -> None:
 
 def show_cursor() -> None:
     _write("\x1b[?25h")
+
+
+def no_echo() -> bool:
+    """Turn OFF terminal echo (keep canonical mode + signal handling).
+
+    Some terminals (Ghostty) acknowledge every a=T kitty-graphics frame by
+    injecting ``<ESC>_Gi=<id>;OK<ESC>\\`` into stdin. With echo on, those
+    acks are echoed to the screen as visible ``^[_Gi=...;OK`` garbage. We
+    never read stdin, so echo must be off for the whole rendering session
+    (raw mode would also break Ctrl-C). Returns True when changed.
+    """
+    import termios
+    try:
+        fd = sys.stdin.fileno()
+        a = termios.tcgetattr(fd)
+        a[3] &= ~termios.ECHO  # lflag
+        termios.tcsetattr(fd, termios.TCSADRAIN, a)
+        return True
+    except Exception:
+        return False
+
+
+def restore_echo() -> None:
+    """Re-enable terminal echo if it was disabled by :func:`no_echo`."""
+    import termios
+    try:
+        fd = sys.stdin.fileno()
+        a = termios.tcgetattr(fd)
+        a[3] |= termios.ECHO
+        termios.tcsetattr(fd, termios.TCSADRAIN, a)
+    except Exception:
+        pass
+
+
+def drain_input() -> None:
+    """Discard ALL pending terminal input (non-blocking).
+
+    Do not call this while interactive keyboard input is active — use
+    :func:`drain_graphics_acks` instead so user keypresses are preserved."""
+    import select
+    fd = sys.stdin.fileno()
+    try:
+        while select.select([fd], [], [], 0)[0]:
+            try:
+                if not os.read(fd, 65536):
+                    break
+            except OSError:
+                break
+    except (ValueError, OSError):
+        pass
+
+
+# Bytes read by drain_graphics_acks that were not kitty acks — consumed by RawKeys.
+_stdin_stash: bytes = b""
+_GRAPHICS_ACK_RE = re.compile(rb"\x1b_Gi=\d+;OK\x1b\\")
+
+
+def pop_stashed_byte() -> bytes | None:
+    """Return one byte from the stdin stash (used by interactive play input)."""
+    global _stdin_stash
+    if not _stdin_stash:
+        return None
+    b = _stdin_stash[:1]
+    _stdin_stash = _stdin_stash[1:]
+    return b
+
+
+def drain_graphics_acks() -> None:
+    """Discard kitty graphics OK acks without consuming user keypresses.
+
+    Non-ack bytes are pushed into an internal stash for :func:`pop_stashed_byte`.
+    """
+    global _stdin_stash
+    import select
+    fd = sys.stdin.fileno()
+    new = b""
+    try:
+        while select.select([fd], [], [], 0)[0]:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            new += chunk
+    except (ValueError, OSError):
+        return
+    if not new:
+        return
+    cleaned = _GRAPHICS_ACK_RE.sub(b"", new)
+    if cleaned:
+        _stdin_stash += cleaned
 
 
 def home() -> None:

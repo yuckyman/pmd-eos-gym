@@ -1,174 +1,250 @@
-"""Step-runner probe harness: scripted navigation of the game from the container.
+"""Step-runner probe: scripted boot, tap, save/load for savestate authoring.
 
-Each step is one of:
-    boot:N          boot the game, run N frames, then capture state
+Uses the same Emulator session lifecycle as RL training and pmd_watch — one
+core, load_state with memory invalidate, shared tap timings. No PMDSkyEnv
+auto-boot (call boot:1800 for intro route, or load:NAME for mid-game).
+
+Ops:
+    boot:N          run N frames from current ROM session (use boot:1800 for intro)
     wait:N          run N frames
-    tap:B:HELD:AFT  press button B for HELD frames, release, run AFT frames
-    hold:B          press and keep holding B (until 'release')
-    release:B       release B
-    cap:NAME        save current framebuffer to tests/scr/NAME.png
+    tap:B:HELD:AFT  press B for HELD frames, release, wait AFT frames
+    mash:B:N:GAP:CAP  press B N times (GAP between); cap every CAP-th press
+    hold:B / release:B
+    cap:NAME        save framebuffer PNG to tests/scr/NAME.png
     save:NAME       save_state to tests/scr/NAME.state
-    load:NAME       load_state from tests/scr/NAME.state
-    desc            print a compact pixel summary (for the host to OCR/describe)
+    load:NAME       load_state from tests/scr/NAME.state (+ post-load settle)
+    touch:FX:FY:HOLD  stylus at framebuffer pixel
+    explore:N:SEED  stochastic walk/dialogue (saves exp_NNNN.state every 60 steps)
+    dlg             print dialogue-box detector stats
+    ram             print compact RAM state (dungeon)
+    desc            print framebuffer summary
 
 Buttons: A B X Y L R START SELECT UP DOWN LEFT RIGHT.
 
-Usage (in container):
-    python3 -m probe boot:1800 tap:START:10:300 cap:menu save:menu
+Examples:
+    PYTHONPATH=src python3 -m probe boot:1800 tap:START:10:300 cap:menu save:menu
+    PYTHONPATH=src python3 -m probe load:exp_0300 mash:X:4:30:0 save:xmenu
+    # 100% battery (injected on first boot: if roms/saves/pmdsky.us.srm exists)
+    PYTHONPATH=src python3 -m probe boot:2700 tap:START:10:360 tap:START:10:480 cap:menu
 """
 
 from __future__ import annotations
 
+import random
 import sys
 from pathlib import Path
 
-import numpy as np
-from PIL import Image
+from emulator import Emulator
+from environment.game_state import GameStateReader
+from rl.emulator_macros import (
+    EXPLORE_GAP,
+    EXPLORE_PRESS,
+    POST_LOAD_FRAMES,
+    detect_dialogue,
+    dialogue_stats,
+    frame_summary,
+    load_battery_file,
+    load_state_file,
+    save_state_file,
+    tap,
+)
+from rl.lock import agent_lock
+from rl.paths import battery_srm, pick_core, pick_rom, save_dir, scr_dir
 
-from environment.pmd import PMDSkyEnv
-
-OUT = Path("/app/tests/scr")
+OUT = scr_dir()
 
 
-def _img_summary(img) -> str:
-    if img is None:
-        return "no-frame"
-    if isinstance(img, Image.Image):
-        img = img.convert("RGB")
-        a = np.asarray(img).astype(int)
-        w, h = img.size
+class ProbeSession:
+    """One emulator session — same stack as run_train / verify_state / pmd_watch."""
+
+    def __init__(self, rom_path: str | None = None, core_path: str | None = None) -> None:
+        sdir = save_dir()
+        self._emu = Emulator(
+            rom_path=rom_path or pick_rom(),
+            core_path=core_path or pick_core(),
+            quiet_logs=True,
+            save_dir=sdir if sdir.is_dir() else None,
+        )
+        self._emu.__enter__()
+        self.frame_count = 0
+        self._reader: GameStateReader | None = None
+        self._battery_loaded = False
+
+    @property
+    def emu(self) -> Emulator:
+        return self._emu
+
+    def reader(self) -> GameStateReader:
+        if self._reader is None:
+            self._reader = GameStateReader(self._emu.memory)
+        return self._reader
+
+    def run(self, n: int) -> None:
+        # chunk boot frames for long intros
+        step = 60
+        left = n
+        while left > 0:
+            chunk = min(step, left)
+            self._emu.run_frames(chunk)
+            self.frame_count += chunk
+            self.maybe_live()
+            left -= chunk
+
+    def inject_battery(self) -> None:
+        """Load the 100% .srm once, before intro frames. skipped on load:."""
+        if self._battery_loaded:
+            return
+        path = battery_srm()
+        if path is None:
+            return
+        n = load_battery_file(self._emu, path)
+        self._battery_loaded = True
+        print(f"[probe] battery {path.name} ({n} bytes)")
+
+    def close(self) -> None:
+        self._emu.close()
+        self._reader = None
+
+    def ram_line(self) -> str:
+        s = self.reader().read_state()
+        parts = [
+            f"leader=({s.leader_x},{s.leader_y}) facing={s.facing}",
+            f"hp={s.hp}/{s.max_hp} belly={s.belly}/{s.max_belly}",
+            f"money={s.money} bag={s.bag_count}",
+            f"stairs=({s.stairs_x},{s.stairs_y}) d={s.stairs_dist}",
+            f"enemy={s.enemy_count} hp={s.enemy_hp} dist={s.enemy_dist}",
+            f"items={s.item_count}",
+        ]
+        if s.item_count:
+            parts.append(f"item=({s.item_x},{s.item_y}) id={s.item_id} qty={s.item_qty}")
+        return " ".join(parts)
+
+
+def _state_path(name: str) -> Path:
+    p = Path(name)
+    if p.suffix != ".state":
+        p = OUT / f"{name}.state"
+    return p
+
+
+def _png_path(name: str) -> Path:
+    p = Path(name)
+    if p.suffix != ".png":
+        p = OUT / f"{name}.png"
+    return p
+
+
+def run_op(session: ProbeSession, op: str, rest: list[str]) -> None:
+    emu = session.emu
+    if op == "boot":
+        n = int(rest[0])
+        session.inject_battery()
+        session.run(n)
+        print(f"[probe] boot {n}: frame={session.frame_count}")
+    elif op == "wait":
+        n = int(rest[0])
+        session.run(n)
+        print(f"[probe] wait {n}")
+    elif op == "tap":
+        b, held, aft = rest[0], int(rest[1]), int(rest[2])
+        session.frame_count += tap(emu, b, hold=held, gap=aft)
+        session.maybe_live()
+        print(f"[probe] tap {b} held {held} + {aft}")
+    elif op == "mash":
+        b = rest[0]
+        presses, gap, capevery = int(rest[1]), int(rest[2]), int(rest[3])
+        for i in range(presses):
+            session.frame_count += tap(emu, b, hold=EXPLORE_PRESS, gap=gap)
+            if capevery and (i + 1) % capevery == 0:
+                img = emu.frame_image()
+                if img is not None:
+                    img.save(OUT / f"mash_{b}_{i + 1:03d}.png")
+        print(f"[probe] mashed {b} x{presses}")
+    elif op == "hold":
+        emu.gamepad.press(rest[0])
+        print(f"[probe] hold {rest[0]}")
+    elif op == "release":
+        emu.gamepad.release(rest[0])
+        print(f"[probe] release {rest[0]}")
+    elif op == "cap":
+        img = emu.frame_image()
+        path = _png_path(rest[0])
+        if img is not None:
+            img.save(path)
+        print(f"[probe] cap {path.name} -> {frame_summary(img)}")
+    elif op == "save":
+        path = _state_path(rest[0])
+        nbytes = save_state_file(emu, path)
+        print(f"[probe] saved {path.name} ({nbytes} bytes)")
+    elif op == "load":
+        path = _state_path(rest[0])
+        ok = load_state_file(emu, path)
+        session._reader = GameStateReader(emu.memory)
+        session.frame_count += POST_LOAD_FRAMES
+        print(f"[probe] loaded {path.name} ok={ok}")
+    elif op == "touch":
+        fx, fy, hold = int(rest[0]), int(rest[1]), int(rest[2])
+        g = emu.gamepad
+        g.touch_fb(fx, fy)
+        session.run(hold)
+        g.release_touch()
+        session.run(10)
+        print(f"[probe] touch ({fx},{fy}) held {hold}")
+    elif op == "explore":
+        n = int(rest[0])
+        seed = int(rest[1]) if len(rest) > 1 else 42
+        rng = random.Random(seed)
+        dlg_btn = ("A", "A", "A", "A", "UP", "UP", "DOWN", "B")
+        ctl_btn = ("RIGHT", "RIGHT", "RIGHT", "RIGHT", "UP", "DOWN", "LEFT", "A", "A", "B")
+        for i in range(n):
+            img = emu.frame_image()
+            btn = rng.choice(dlg_btn if detect_dialogue(img) else ctl_btn)
+            session.frame_count += tap(emu, btn, hold=EXPLORE_PRESS, gap=EXPLORE_GAP)
+            if (i + 1) % 60 == 0:
+                path = OUT / f"exp_{i + 1:04d}.state"
+                nbytes = save_state_file(emu, path)
+                img = emu.frame_image()
+                print(
+                    f"[probe] explore {i + 1}/{n}: saved {path.name} "
+                    f"({nbytes} bytes) {frame_summary(img)}"
+                )
+        print(f"[probe] explore done ({n} decisions, seed {seed})")
+    elif op == "dlg":
+        dark, bright, is_dlg = dialogue_stats(emu.frame_image())
+        print(
+            f"[probe] dlg dark={dark:.2f} bright={bright:.2f} dialogue={is_dlg}"
+        )
+    elif op == "ram":
+        print(f"[probe] {session.ram_line()}")
+    elif op == "desc":
+        print(f"[probe] {frame_summary(emu.frame_image())}")
+    elif op == "live":
+        raise SystemExit(
+            "'live' removed — use dev/play.py or run_train --render"
+        )
     else:
-        a = np.asarray(img).astype(int)
-        h, w = a.shape[:2]
-    return (f"{w}x{h} mean=({a[...,0].mean():.0f},{a[...,1].mean():.0f},"
-            f"{a[...,2].mean():.0f}) std={a.std():.1f}")
+        print(f"[probe] unknown op {op}")
 
 
 def main() -> int:
+    from rl.render import reject_deprecated_live_view
+
+    reject_deprecated_live_view()
     steps = sys.argv[1:]
     if not steps:
         print(__doc__)
         return 1
     OUT.mkdir(parents=True, exist_ok=True)
 
-    env = PMDSkyEnv()
-    try:
-        obs, info = env.reset()  # boots boot_frames (1800)
-        print(f"[probe] reset: frame={info['frame_count']} "
-              f"top={_img_summary(obs.top)}")
-        for step in steps:
-            op, *rest = step.split(":")
-            if op == "boot":
-                n = int(rest[0])
-                env._emulator.run_frames(n)
-                env._frame_count += n
-                print(f"[probe] boot extra {n}: frame={env._frame_count}")
-            elif op == "wait":
-                n = int(rest[0]); env._emulator.run_frames(n); env._frame_count += n
-                print(f"[probe] wait {n}")
-            elif op == "tap":
-                b, held, aft = rest[0], int(rest[1]), int(rest[2])
-                env.step(b)
-                # step holds for action_repeat; emulate hold+release manually
-                g = env._emulator.gamepad
-                g.press(b); env._emulator.run_frames(held); g.release_all()
-                env._emulator.run_frames(aft)
-                env._frame_count += held + aft
-                print(f"[probe] tap {b} held {held} + {aft}")
-            elif op == "mash":
-                # mash:BUTTON:PRESSES:GAP:CAPEVERY  — press BUTTON PRESSES times
-                # with GAP frames between; capture every CAPEVERY-th press.
-                b = rest[0]
-                presses, gap, capevery = int(rest[1]), int(rest[2]), int(rest[3])
-                g = env._emulator.gamepad
-                for i in range(presses):
-                    g.press(b); env._emulator.run_frames(6); g.release_all()
-                    env._emulator.run_frames(gap)
-                    env._frame_count += 6 + gap
-                    if capevery and (i + 1) % capevery == 0:
-                        img = env._emulator.frame_image()
-                        if img is not None:
-                            img.save(OUT / f"mash_{b}_{i + 1:03d}.png")
-                print(f"[probe] mashed {b} x{presses}")
-            elif op == "hold":
-                env._emulator.gamepad.press(rest[0])
-                print(f"[probe] hold {rest[0]}")
-            elif op == "release":
-                env._emulator.gamepad.release(rest[0])
-                print(f"[probe] release {rest[0]}")
-            elif op == "cap":
-                img = env._emulator.frame_image()
-                if img is not None:
-                    img.save(OUT / f"{rest[0]}.png")
-                print(f"[probe] cap {rest[0]} -> {_img_summary(img)}")
-            elif op == "save":
-                st = env.save_state()
-                (OUT / f"{rest[0]}.state").write_bytes(st or b"")
-                print(f"[probe] saved {rest[0]}.state ({len(st or b'')} bytes)")
-            elif op == "load":
-                st = (OUT / f"{rest[0]}.state").read_bytes()
-                ok = env.load_state(st)
-                env._emulator.run_frames(1)
-                print(f"[probe] loaded {rest[0]}.state ok={ok}")
-            elif op == "touch":
-                # touch:FX:FY:HOLD — stylus press at framebuffer pixel (FX, FY)
-                # for HOLD frames, then lift.
-                fx, fy, hold = int(rest[0]), int(rest[1]), int(rest[2])
-                g = env._emulator.gamepad
-                g.touch_fb(fx, fy)
-                env._emulator.run_frames(hold)
-                g.release_touch()
-                env._emulator.run_frames(10)
-                env._frame_count += hold + 10
-                print(f"[probe] touch ({fx},{fy}) held {hold}")
-            elif op == "explore":
-                # explore:N:SEED — N stochastic input decisions (seeded), saving a
-                # state every 60 decisions to exp_NN.state. Dialogue mode = A-heavy
-                # + UP/DOWN (moves Yes/No cursors); control mode = RIGHT-biased walk.
-                import random as _random
-                n = int(rest[0])
-                seed = int(rest[1]) if len(rest) > 1 else 42
-                rng = _random.Random(seed)
-                dlg_btn = ("A", "A", "A", "A", "UP", "UP", "DOWN", "B")
-                ctl_btn = ("RIGHT", "RIGHT", "RIGHT", "RIGHT", "UP", "DOWN", "LEFT", "A", "A", "B")
-                g = env._emulator.gamepad
-                for i in range(n):
-                    img = env._emulator.frame_image()
-                    band = np.asarray(img.convert("RGB")).astype(int)[300:, :, :] if img else None
-                    dlg = band is not None and (band.mean(axis=2) < 70).mean() > 0.30 \
-                        and (band.mean(axis=2) > 180).mean() > 0.01
-                    btn = rng.choice(dlg_btn if dlg else ctl_btn)
-                    g.press(btn)
-                    env._emulator.run_frames(6)
-                    g.release_all()
-                    env._emulator.run_frames(24)
-                    env._frame_count += 30
-                    if (i + 1) % 60 == 0:
-                        st = env.save_state()
-                        (OUT / f"exp_{i + 1:04d}.state").write_bytes(st or b"")
-                        img = env._emulator.frame_image()
-                        print(f"[probe] explore {i + 1}/{n}: saved exp_{i + 1:04d}.state "
-                              f"({_img_summary(img)})")
-                print(f"[probe] explore done ({n} decisions, seed {seed})")
-            elif op == "dlg":
-                # Heuristic dialogue-box detector: dark band with bright border
-                # in the bottom ~25% of the bottom screen.
-                img = env._emulator.frame_image()
-                if img is None:
-                    print("[probe] dlg no-frame")
-                else:
-                    a = np.asarray(img.convert("RGB")).astype(int)
-                    band = a[300:, :, :]  # y 300..383 (bottom of bottom screen)
-                    dark = (band.mean(axis=2) < 70).mean()
-                    bright = (band.mean(axis=2) > 180).mean()
-                    print(f"[probe] dlg dark={dark:.2f} bright={bright:.2f} "
-                          f"(dialogue={dark > 0.30 and bright > 0.01})")
-            elif op == "desc":
-                print(f"[probe] {_img_summary(env._emulator.frame_image())}")
-            else:
-                print(f"[probe] unknown op {op}")
-    finally:
-        env.close()
+    with agent_lock():
+        session = ProbeSession()
+        try:
+            print("[probe] emulator ready (rom loaded; no auto-boot — use boot: or load:)")
+            for step in steps:
+                op, *rest = step.split(":")
+                run_op(session, op, rest)
+        finally:
+            session.close()
     print("[probe] done")
     return 0
 

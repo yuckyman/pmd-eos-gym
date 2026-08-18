@@ -17,9 +17,9 @@ Perf notes (measured on this machine, pane wE:p21):
     read-timeout per frame for an ack that never comes (herdr acks with
     silence). With wait_ms=10 and raw RGB frames: ~73fps (NEAREST) / ~62fps
     (LANCZOS) client-side. The host-terminal repaint is the remaining cap.
-  - ghostty: PNG compress_level=0, draw-then-delete (delete previous AFTER the
-    new frame is transmitted -> no flicker). Client encode: ~150fps at 4x,
-    ~72fps at 6x fullscreen scale.
+  - ghostty: PNG compress_level=0, fixed image id + in-place retransmit
+    (C=1, q=2) -> no flicker, no scroll-away, no per-frame OK acks. Client
+    encode: ~150fps at 4x, ~72fps at 6x fullscreen scale.
 
 Engines (--engine; default: auto):
   auto     detect the environment: herdr pane -> kitty-graphics terminal ->
@@ -69,6 +69,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import math
 import os
 import random
 import re
@@ -307,6 +308,9 @@ class Renderer:
 
         if engine == "ghostty":
             from kitty import clear_all, hide_cursor, term_pixel_size
+            # Do NOT disable ECHO (Ghostty paints a lock for Secure Keyboard
+            # Entry). Do NOT use q=0 — that means *always ack*. q=2 = errors
+            # only so Gi=1;OK never hits the tty. Drain leftovers anyway.
             hide_cursor()
             clear_all()
             self._wipe_stdout()
@@ -403,7 +407,12 @@ class Renderer:
             pil = (pil.crop((0, 0, w, h // 2)) if self._screen == "top"
                    else pil.crop((0, h // 2, w, h)))
         if self.engine == "ghostty":
-            self._ghostty(pil)
+            try:
+                self._ghostty(pil)
+            except Exception as e:
+                if not getattr(self, "_ghostty_logged_err", False):
+                    print(f"[pmd_watch] ghostty frame err: {e!r}", file=sys.stderr)
+                    self._ghostty_logged_err = True
         elif self.engine == "blocks":
             self._blocks(pil)
         elif self.engine == "herdr" and self._g is not None:
@@ -411,35 +420,77 @@ class Renderer:
         self._tick()
 
     def _ghostty(self, pil):
-        from kitty import delete_id, transmit_png
+        # Ghostty drops direct RGB over ~10MB; filling a retina maximized
+        # window at 1:1 pixels blows that. Also: never print to this tty —
+        # stdout is the kitty stream, stderr is the same pty unless detached.
+        import numpy as np
+        from kitty import drain_graphics_acks, transmit_rgb
+
+        MAX_RGB = 8 * 1024 * 1024
+        MAX_SCALE = 4.0
         try:
             cols, rows = os.get_terminal_size()
         except Exception:
             cols, rows = 80, 24
-        out = sys.stdout.buffer
         if self._fullscreen:
-            # fill the window as much as possible: prefer the terminal's real
-            # pixel size (queried once); fall back to a cols*8 x rows*16 est.
             if self._term_px:
                 max_w, max_h = self._term_px
             else:
                 max_w, max_h = cols * 8, rows * 16 - 1
             scale = min(max_w / pil.width, max_h / pil.height)
-            out.write(b"\x1b[H")
         else:
             avail = max(cols - self._margin_cols, 1)
             max_w, max_h = avail * 8, (rows - 1) * 16
-            scale = min(max_w / pil.width, max_h / pil.height, 4.0)
-            out.write(f"\x1b[1;{self._margin_cols + 1}H".encode())
-        disp = pil.resize((max(int(pil.width * scale), 1), max(int(pil.height * scale), 1)),
-                          self._resize)
-        buf = io.BytesIO()
-        disp.save(buf, format="PNG", compress_level=0)
-        self._gid += 1
-        gid = self._gid
-        transmit_png(buf.getvalue(), image_id=gid)
-        if self._gid > 1:
-            delete_id(self._gid - 1)  # delete previous AFTER drawing new -> no blank gap
+            scale = min(max_w / pil.width, max_h / pil.height)
+        scale = min(scale, MAX_SCALE)
+        iscale = max(int(scale), 1)
+        if iscale * pil.width <= max_w and iscale * pil.height <= max_h:
+            scale = float(iscale)
+        w = max(int(pil.width * scale), 1)
+        h = max(int(pil.height * scale), 1)
+        if w * h * 3 > MAX_RGB:
+            s = math.sqrt(MAX_RGB / 3.0 / (pil.width * pil.height))
+            scale = min(scale, s)
+            w = max(int(pil.width * scale), 1)
+            h = max(int(pil.height * scale), 1)
+        # Layout size fills the window; transmit stays small so 1x emu
+        # pacing isn't eaten by a 4.7MB kitty write every frame. Ghostty
+        # scales the pixels via c/r. 2x nearest keeps the pixel grid.
+        TX_SCALE = 2
+        tx = min(TX_SCALE, max(int(round(scale)), 1))
+        tw, th = pil.width * tx, pil.height * tx
+        disp = pil.resize((tw, th), self._resize)
+        gc = gr = None
+        if self._fullscreen:
+            cw, ch = max_w / max(cols, 1), max_h / max(rows, 1)
+            gc = max(math.ceil(w / cw), 1)
+            gr = max(math.ceil(h / ch), 1)
+            col0 = 1 + max((cols - gc) // 2, 0)
+            row0 = 1 + max((rows - gr) // 2, 0)
+            os.write(sys.stdout.fileno(), f"\x1b[{row0};{col0}H".encode())
+        else:
+            os.write(sys.stdout.fileno(), f"\x1b[1;{self._margin_cols + 1}H".encode())
+        rgb = np.ascontiguousarray(np.asarray(disp.convert("RGB"), dtype=np.uint8)).tobytes()
+        expect = disp.width * disp.height * 3
+        if len(rgb) != expect:
+            print(
+                f"[pmd_watch] rgb size {len(rgb)} != {expect} "
+                f"({disp.width}x{disp.height})",
+                file=sys.stderr,
+            )
+            return
+        if self._seq == 0:
+            print(
+                f"[pmd_watch] first rgb frame {disp.width}x{disp.height} "
+                f"bytes={len(rgb)} display={w}x{h} cells={gc}x{gr} "
+                f"term_px={self._term_px} term={cols}x{rows}",
+                file=sys.stderr,
+            )
+        transmit_rgb(
+            rgb, disp.width, disp.height, image_id=1,
+            columns=gc, rows=gr,
+        )
+        drain_graphics_acks()
         self._seq += 1
 
     def _herdr(self, pil):
@@ -561,9 +612,10 @@ class Renderer:
     def close(self):
         if self.engine == "ghostty":
             try:
-                from kitty import clear_all, show_cursor
+                from kitty import clear_all, restore_echo, show_cursor
                 clear_all()
                 show_cursor()
+                restore_echo()
             except Exception:
                 pass
         if self._sock is not None:
@@ -654,17 +706,18 @@ def _spawn_render_window(args, maximize: bool, reason: str = "") -> bool | None:
         return False  # we ARE the spawned child: render in place
     if args.follow or args.view_only:
         return False  # text-only / external streamer: nothing to show here
-    # The one-at-a-time emulator lock: refuse to open a window that would
-    # exit immediately on the busy lock.
-    try:
-        from rl.lock import LockHeld, agent_lock
-        with agent_lock():
-            pass  # acquire + release: is the emulator free right now?
-    except LockHeld as e:
-        print(f"[pmd_watch] {e}", file=sys.stderr)
-        print("[pmd_watch] not opening a render window while the emulator is "
-              "busy — tail the run with `pmd_watch --follow` instead", file=sys.stderr)
-        return None
+    # Passive followers (--follow) may spawn even if the emulator lock is held.
+    skip_lock = False
+    if not skip_lock:
+        try:
+            from rl.lock import LockHeld, agent_lock
+            with agent_lock():
+                pass  # acquire + release: is the emulator free right now?
+        except LockHeld as e:
+            print(f"[pmd_watch] {e}", file=sys.stderr)
+            print("[pmd_watch] not opening a render window while the emulator is "
+                  "busy — tail the run with `pmd_watch --follow` instead", file=sys.stderr)
+            return None
     root = str(HERE.parent)
     argv = []
     it = iter(sys.argv[1:])
@@ -760,7 +813,7 @@ def main() -> int:
             print(f"[pmd_watch] auto engine={engine} pane={pane or '-'} ({why})")
         return 0
 
-    # --engine auto: resolve the renderer from the terminal environment. A
+    # --engine auto: resolve the renderer from the terminal environment.
     # terminal that cannot render gets a NEW window with the same command
     # re-exec'd inside it (the child re-detects; PMD_WATCH_FS_CHILD stops
     # recursion) — or the blocks fallback when nothing launchable exists.
@@ -843,11 +896,20 @@ def main() -> int:
 
     why = f" ({detect_note})" if detect_note else ""
     pane = f" pane={args.pane}" if (args.engine == "herdr" and args.pane) else ""
-    print(f"[pmd_watch] engine={args.engine}{why}{pane} state={state} "
-          f"fps={args.fps}{' fullscreen' if args.fullscreen else ''}"
-          f"{' view-only' if args.view_only else ''}"
-          f"{' explore' if args.explore else ''}"
-          f"{' script=' + ' '.join(script or []) if script else ''}", flush=True)
+    start_msg = (f"[pmd_watch] engine={args.engine}{why}{pane} state={state} "
+                 f"fps={args.fps}{' fullscreen' if args.fullscreen else ''}"
+                 f"{' view-only' if args.view_only else ''}"
+                 f"{' explore' if args.explore else ''}"
+                 f"{' script=' + ' '.join(script or []) if script else ''}")
+    if args.fullscreen:
+        # keep the window pristine: the startup line goes to the log, and
+        # stray warnings (libretro RuntimeWarning etc.) are silenced — any
+        # text would sit in the letterbox around the centered image.
+        log.write(start_msg + "\n")
+        import warnings
+        warnings.filterwarnings("ignore")
+    else:
+        print(start_msg, flush=True)
 
     if args.view_only:
         # external agent streams into the pane; we just cleared the screen
